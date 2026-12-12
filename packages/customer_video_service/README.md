@@ -117,7 +117,7 @@ await controller.endCall(sessionId: id, reason: CallEndReason.remote);
 - 等待支持缩小、恢复和取消。重复准入只发起一次入房，取消后的旧 ID 无法重新开摄。已有直连入口可继续使用 `startCall()`。
 - 宿主收到坐席接听通知即可调用 `updateBusinessState`。如业务侧提供了共同接听时刻，可选传 `acceptedAt`。`acceptCall` 处理本地接听时也支持 `acceptedAt`。两端系统时钟同步时，即使事件送达时间不同，也会显示同一通话时长。未传有效时间时按本机收到接听的时间起算，首个有效时间可以补正。随后由单调时钟推进，重复通知不会重启计时。活动会话和结束摘要均可读取 `acceptedAt`。
 - `state.queue` 区分人数未知（unknown）、无需排队（none）与正在排队（queued）。人数大于零且未传预计时长时按每人 5 分钟估算。宿主从 `estimatedWait` 读取时长，接听后队列清空。
-- 每次呼叫可通过 `CallRequest.mediaOptions` 覆盖初始镜头、清晰度及主画面。`localAvatarPath` 接收宿主已缓存的本机绝对文件路径。开关摄像头时保留主副画面位置，点副画面可手动互换。关摄一方在原位显示头像：用户使用个人头像，加载失败时使用默认人像，坐席使用客服头像。全屏通话中的主画面使用深色背景，右上角头像卡使用青绿色背景并显示通话时长。头像路径仅供本地渲染使用。
+- 每次呼叫可通过 `CallRequest.mediaOptions` 覆盖初始镜头、清晰度及主画面。`localAvatarPath` 接收宿主已缓存的本机绝对文件路径。开关摄像头时保留主副画面位置，点副画面可手动互换。关摄一方在原位显示头像：用户使用个人头像，加载失败时使用默认人像，坐席使用客服头像。全屏通话中的主画面使用深色背景，右上角头像卡使用青绿色背景并显示通话时长。通话中头像缓存写入完成后，可调用 `controller.updateLocalAvatar(sessionId: id, path: avatarFilePath)` 刷新当前会话的头像，传入 `null` 可恢复默认人像。头像路径仅供本地渲染使用。
 
 ## 视频客服界面
 

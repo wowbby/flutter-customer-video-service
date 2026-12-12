@@ -200,6 +200,17 @@ class CallManager extends SessionNotifier {
     _notify();
   }
 
+  String? get localAvatarPath => _session?.localAvatarPath;
+
+  void updateLocalAvatar({required String sessionId, required String? path}) {
+    _requireSession(sessionId);
+    CallRequest.validateLocalAvatarPath(path);
+    final session = _session!;
+    if (session.localAvatarPath == path) return;
+    session.localAvatarPath = path;
+    _notify();
+  }
+
   void updateQueue(
       {required String sessionId, int? peopleAhead, Duration? estimatedWait}) {
     _requireSession(sessionId);
@@ -1060,7 +1071,7 @@ class CallManager extends SessionNotifier {
       'businessState': businessState.name,
       'acceptedAtMs': acceptedAt?.millisecondsSinceEpoch,
       'queueLabel': queueLabel,
-      'localAvatarPath': context?.request.localAvatarPath,
+      'localAvatarPath': localAvatarPath,
       'rotated': rotated,
       'canToggleOrientation': canToggleOrientation,
       'remoteVideo': remoteVideo,
@@ -1120,7 +1131,9 @@ class CallManager extends SessionNotifier {
 }
 
 class _CallSession {
-  _CallSession(this.context, this.mediaOptions, this.waitForAdmission);
+  _CallSession(this.context, this.mediaOptions, this.waitForAdmission)
+      : localAvatarPath = context.request.localAvatarPath;
+  String? localAvatarPath;
   final CallMediaOptions mediaOptions;
   final bool waitForAdmission;
   bool canAdmit = false;

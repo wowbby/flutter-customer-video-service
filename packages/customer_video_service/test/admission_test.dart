@@ -351,6 +351,75 @@ void main() {
     expect(actions, hasLength(2));
   });
 
+  test('runtime avatar belongs to the current session and survives restore',
+      () async {
+    configure();
+    const initialPath = '/cache/initial.jpg';
+    final first = await controller.beginWaiting(
+        request: const CallRequest(localAvatarPath: initialPath));
+    await controller.admit(sessionId: first, credentials: settings);
+    await controller.acceptCall(sessionId: first);
+    controller.swapVideo();
+    await controller.setCameraEnabled(false);
+    final accepted = controller.state.acceptedAt;
+    controller.minimize();
+
+    void update(String id, String? path) =>
+        controller.updateLocalAvatar(sessionId: id, path: path);
+    var notifications = 0;
+    controller.addListener(() => notifications++);
+    final before = native.calls.length;
+    update(first, '/cache/latest.jpg');
+    expect(controller.localAvatarPath, '/cache/latest.jpg');
+    expect(latestPresentation()['localAvatarPath'], '/cache/latest.jpg');
+    expect(latestPresentation()['mode'], 'mini');
+    expect(native.calls.skip(before).map((c) => c.$1), ['updatePresentation']);
+    expect(notifications, 1);
+    update(first, '/cache/latest.jpg');
+    for (final invalid in [
+      'relative.jpg',
+      'https://avatar',
+      '//server/share',
+      '/a\u0000b'
+    ]) {
+      expect(() => update(first, invalid), throwsArgumentError);
+    }
+    expect(notifications, 1);
+    expect(native.calls.length, before + 1);
+    expect(controller.state.context!.request.localAvatarPath, initialPath);
+    controller.restore();
+    expect(latestPresentation()['localAvatarPath'], '/cache/latest.jpg');
+    expect(controller.state.acceptedAt, accepted);
+    expect(controller.primaryVideo, VideoRole.remote);
+    expect(controller.state.media.cameraEnabled, isFalse);
+
+    final download = Completer<String>();
+    final lateUpdate = download.future.then((path) => update(first, path));
+    update(first, null);
+    expect(controller.localAvatarPath, isNull);
+    expect(latestPresentation()['localAvatarPath'], isNull);
+    update(first, '/cache/last.jpg');
+    final release = Completer<Object?>();
+    native.handler =
+        (method, _) async => method == 'leave' ? release.future : null;
+    final ending = controller.hangup();
+    expect(() => update(first, '/cache/late.jpg'), invalidSession);
+    release.complete(null);
+    await ending;
+    expect(controller.state.lastSummary!.context.request.localAvatarPath,
+        initialPath);
+    expect(controller.localAvatarPath, isNull);
+
+    final second = await controller.beginWaiting();
+    update(second, '/cache/second.jpg');
+    final rejected = expectLater(lateUpdate, invalidSession);
+    download.complete('/cache/late.jpg');
+    await rejected;
+    expect(controller.localAvatarPath, '/cache/second.jpg');
+    expect(latestPresentation()['sessionId'], second);
+    expect(latestPresentation()['localAvatarPath'], '/cache/second.jpg');
+  });
+
   test(
       'per-call media and avatar are isolated; only swapping changes the primary role',
       () async {

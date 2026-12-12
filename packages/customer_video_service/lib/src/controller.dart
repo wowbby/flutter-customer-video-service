@@ -92,7 +92,14 @@ class VideoServiceController extends SessionNotifier
         endReason: _manager.endReason,
         diagnostic: _manager.diagnostic,
       );
-  String? get localAvatarPath => _manager.context?.request.localAvatarPath;
+  String? get localAvatarPath => _manager.localAvatarPath;
+
+  /// Updates the active call's cached avatar. Pass null to use the default portrait.
+  void updateLocalAvatar({required String sessionId, required String? path}) {
+    _checkOpen();
+    _manager.updateLocalAvatar(sessionId: sessionId, path: path);
+  }
+
   Stream<CallUserAction> get userActions => _manager.userActions;
   Stream<CallSummary> get ended => _manager.ended;
 

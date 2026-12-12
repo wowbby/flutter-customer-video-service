@@ -18,14 +18,17 @@ class CallRequest {
   /// Absolute app-local file path resolved by the trusted host.
   final String? localAvatarPath;
 
-  void validate() {
-    final path = localAvatarPath;
+  static void validateLocalAvatarPath(String? path) {
     if (path != null &&
         (!path.startsWith('/') ||
             path.startsWith('//') ||
             path.contains(String.fromCharCode(0)))) {
       throw ArgumentError('Invalid local avatar file path');
     }
+  }
+
+  void validate() {
+    validateLocalAvatarPath(localAvatarPath);
     for (final value in [businessId, scene]) {
       if (value != null && (value.trim().isEmpty || value.runes.length > 128)) {
         throw ArgumentError('Invalid call request');
