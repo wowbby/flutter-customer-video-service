@@ -352,7 +352,7 @@ void main() {
   });
 
   test(
-      'per-call media and avatar are isolated; explicit remote mute or local camera off changes primary',
+      'per-call media and avatar are isolated; only swapping changes the primary role',
       () async {
     configure();
     const request = CallRequest(
@@ -371,18 +371,26 @@ void main() {
     expect(controller.primaryVideo, VideoRole.local);
     native.emit('mediaTrackState', id,
         {'uid': 9, 'track': 'remoteVideo', 'state': 0, 'reason': 5});
+    expect(controller.primaryVideo, VideoRole.local);
+    expect(controller.canSwapVideo, isTrue);
+    controller.swapVideo();
     expect(controller.primaryVideo, VideoRole.remote);
+    await controller.setCameraEnabled(false);
+    expect(controller.primaryVideo, VideoRole.remote);
+    expect(controller.canSwapVideo, isTrue);
+    controller.swapVideo();
+    expect(controller.primaryVideo, VideoRole.local);
     native.emit('mediaTrackState', id,
         {'uid': 9, 'track': 'remoteVideo', 'state': 2, 'reason': 6});
     expect(controller.primaryVideo, VideoRole.local);
-    await controller.setCameraEnabled(false);
+    controller.swapVideo();
     expect(controller.primaryVideo, VideoRole.remote);
-    expect(controller.canSwapVideo, isFalse);
     await controller.setCameraEnabled(true);
-    expect(controller.primaryVideo, VideoRole.local);
+    expect(controller.primaryVideo, VideoRole.remote);
     await controller.hangup();
     expect(controller.localAvatarPath, isNull);
     await controller.startCall();
+    expect(controller.primaryVideo, VideoRole.local);
     expect(
         native.calls.lastWhere((c) => c.$1 == 'join').$2['videoQuality'], 'sd');
     expect(controller.localAvatarPath, isNull);

@@ -398,7 +398,7 @@ export struct CustomerRtcOverlay {
   private cardWidth(): number { return this.mini() ? this.panelWidth() : this.secondaryWidth(); }
   private cardHeight(): number { return this.mini() ? this.panelHeight() : this.secondaryHeight(); }
   private cardHasPicture(): boolean {
-    return this.mini() ? this.state.cardShowsVideo : (this.state.primaryVideo === 'remote' || this.state.miniRemoteVideo);
+    return this.state.cardAvatarRole === undefined;
   }
   // The 259px asset includes transparent padding around a 180px portrait.
   private cardAvatarScale(): number {
@@ -416,7 +416,12 @@ export struct CustomerRtcOverlay {
   cardFace() {
     Stack({ alignContent: Alignment.Center }) {
       Stack({ alignContent: Alignment.Center }) {
-        if (!this.cardHasPicture()) {
+        if (this.state.cardAvatarRole === 'local') {
+          Stack() { this.personalAvatar(180 * this.cardAvatarScale()) }
+            .width(180 * this.cardAvatarScale()).height(180 * this.cardAvatarScale())
+            .position({ x: '50%', y: this.cardHeight() * 64 / 150 - 1.5 })
+            .markAnchor({ x: '50%', y: '50%' })
+        } else if (this.state.cardAvatarRole === 'remote') {
           Image($r('app.media.service_avatar')).width(180 * this.cardAvatarScale()).aspectRatio(1)
             .scale({ x: 259 / 180, y: 259 / 180 }).objectFit(ImageFit.Contain).accessibilityLevel('no')
             .position({ x: '50%', y: this.cardHeight() * 64 / 150 - 1.5 + 15.5 * this.cardAvatarScale() })
@@ -467,15 +472,18 @@ export struct CustomerRtcOverlay {
   streamLayer(role: string, session: string) {
     Stack() {
       HostVideo({ role: role, session: session, ticket: this.ticket }).width('100%').height('100%')
-      if (role === 'local' && !this.state.cameraEnabled) {
+      if (this.state.showsCameraOffBackground(role) || (this.mini() && role === 'local' && !this.state.cameraEnabled)) {
         Stack({alignContent: Alignment.Center}) {
-          this.personalAvatar(this.isInset(role) ? Math.min(58, this.secondaryWidth() * 0.7) : Math.min(100, this.panelHeight() * 0.19))
+          if (this.state.showsCameraOffBackground(role)) {
+            Image($r('app.media.call_camera_off_background')).width('100%').height('100%')
+              .objectFit(ImageFit.Cover).accessibilityLevel('no').hitTestBehavior(HitTestMode.None)
+          }
+          if (role === 'local') {
+            this.personalAvatar(this.isInset(role) ? Math.min(58, this.secondaryWidth() * 0.7) : Math.min(100, this.panelHeight() * 0.19))
+          } else {
+            this.avatar(Math.min(100, this.panelHeight() * 0.19))
+          }
         }.width('100%').height('100%').backgroundColor('#1D2626')
-      }
-      if (role === 'remote' && !this.state.miniRemoteVideo && !this.mini() &&
-          this.state.showsCallSurface && !this.isInset(role)) {
-        Stack() { this.avatar(Math.min(100, this.panelHeight() * 0.19)) }
-          .width('100%').height('100%').linearGradient({ angle: 180, colors: [['#70C2BE', 0], ['#53908D', 1]] })
       }
     }.width(this.isInset(role) ? this.secondaryWidth() : this.canvasWidth())
       .height(this.isInset(role) ? this.secondaryHeight() : this.canvasHeight())

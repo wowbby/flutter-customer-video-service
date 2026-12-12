@@ -49,12 +49,14 @@ android {
 
     defaultConfig {
         minSdk = 21
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     dependencies {
         // Core audio/video only; optional effects, recording and screen sharing are excluded.
         implementation("io.agora.rtc:full-rtc-basic:4.6.0")
         testImplementation("junit:junit:4.13.2")
+        androidTestImplementation("androidx.test:runner:1.6.2")
     }
 
     testOptions {

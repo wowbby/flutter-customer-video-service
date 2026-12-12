@@ -19,4 +19,5 @@ flutter:
   assets:
     - assets/service_avatar.png
     - assets/call_wait_background.jpg
+    - assets/call_camera_off_background.jpg
     - assets/call_icons/

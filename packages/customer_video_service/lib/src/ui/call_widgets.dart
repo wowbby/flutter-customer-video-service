@@ -60,8 +60,7 @@ class _PeerVideoCard extends StatelessWidget {
       foregroundPainter: const _MiniCardBorder(),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: local && !showVideo ? const Color(0xFF273434) : null,
-          gradient: showVideo || local
+          gradient: showVideo
               ? null
               : waiting
                   ? const LinearGradient(
@@ -76,14 +75,15 @@ class _PeerVideoCard extends StatelessWidget {
           child: ClipRRect(
             borderRadius: const BorderRadius.all(Radius.circular(18.5)),
             child: Stack(fit: StackFit.expand, children: [
-              if (!showVideo && local)
-                Center(child: _LocalAvatar(path: controller.localAvatarPath))
-              else if (!showVideo)
-                const FractionallySizedBox(
-                  alignment: Alignment(0, -22 / 89),
+              if (!showVideo)
+                FractionallySizedBox(
+                  alignment: const Alignment(0, -22 / 89),
                   widthFactor: 58 / 81,
                   heightFactor: 58 / 147,
-                  child: FittedBox(child: _ServiceAvatar.mini()),
+                  child: FittedBox(
+                      child: local
+                          ? _LocalAvatar(path: controller.localAvatarPath)
+                          : const _ServiceAvatar.mini()),
                 ),
               Align(
                 alignment: Alignment.bottomCenter,

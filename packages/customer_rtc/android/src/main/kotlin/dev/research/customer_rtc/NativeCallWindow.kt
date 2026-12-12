@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.ViewTreeObserver
 import android.view.ViewConfiguration
@@ -73,11 +74,16 @@ internal class NativeCallWindow(
     private val blankMain = View(context).apply {
         setBackgroundColor(0xFF1D2626.toInt())
     }
+    private val cameraOffBackdrop = ImageView(context).apply {
+        setImageResource(R.drawable.call_camera_off_background)
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    private val servicePortrait = cardAvatar()
     private val avatarCard = FrameLayout(context).apply {
-        background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0xFF70C2BE.toInt(), 0xFF53908D.toInt())).apply { cornerRadius = dp(20).toFloat() }
+        background = answeredCardBody(20f)
         clipToOutline = true
-        addView(cardAvatar(), FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
+        addView(servicePortrait, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
     }
     private val localAvatar = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -88,7 +94,7 @@ internal class NativeCallWindow(
     private var localAvatarPath: String? = null
     private val localPaused = FrameLayout(context).apply {
         contentDescription = "本机摄像头已关闭"
-        background = rounded(0xFF283133.toInt(), dp(20).toFloat())
+        background = answeredCardBody(20f)
         clipToOutline = true
         addView(localAvatar, FrameLayout.LayoutParams(dp(50), dp(50), Gravity.CENTER))
     }
@@ -142,7 +148,8 @@ internal class NativeCallWindow(
             cornerRadius = radius * context.resources.displayMetrics.density
         }
     private val waitingBody = cardGradient(0xFF222D2D.toInt(), 0xFF273434.toInt(), 18.5f)
-    private val answeredBody = cardGradient(0xFF70C2BE.toInt(), 0xFF53908D.toInt(), 18.5f)
+    private fun answeredCardBody(radius: Float) = cardGradient(0xFF70C2BE.toInt(), 0xFF53908D.toInt(), radius)
+    private val answeredBody = answeredCardBody(18.5f)
     // White at 70–80% over the waiting and answered background stops.
     private val waitingBorder = cardGradient(0xFFBDC0C0.toInt(), 0xFFD4D6D6.toInt(), 20f)
     private val answeredBorder = cardGradient(0xFFD4EDEB.toInt(), 0xFFDDE9E8.toInt(), 20f)
@@ -625,11 +632,19 @@ internal class NativeCallWindow(
         sub.place(cardX, cardY, cardWidth, cardHeight)
         val mainFallback = if (mainLocal) localPaused else avatarCard
         val subFallback = if (mainLocal) avatarCard else localPaused
+        if (cameraOffBackdrop.parent !== mainFallback) {
+            (cameraOffBackdrop.parent as? ViewGroup)?.removeView(cameraOffBackdrop)
+            mainFallback.addView(cameraOffBackdrop, 0, FrameLayout.LayoutParams(-1, -1))
+        }
+        cameraOffBackdrop.show(!mini && !probe && showCall)
         mainFallback.place(0, 0, w, mediaHeight)
         subFallback.place(cardX, cardY, cardWidth, cardHeight)
         val diameter = if (mainLocal) minOf(dp(100), w, mediaHeight) else minOf(dp(58), cardWidth, cardHeight)
         val avatarParams = localAvatar.layoutParams as FrameLayout.LayoutParams
-        if (avatarParams.width != diameter) {
+        // The inset portrait is centered above the duration footer.
+        val portraitOffset = if (mainLocal) 0 else (cardHeight * 22 / 150)
+        if (avatarParams.width != diameter || avatarParams.bottomMargin != portraitOffset) {
+            avatarParams.bottomMargin = portraitOffset
             avatarParams.width = diameter
             avatarParams.height = diameter
             localAvatar.layoutParams = avatarParams
@@ -637,8 +652,8 @@ internal class NativeCallWindow(
         (mainFallback.background as GradientDrawable).cornerRadius = 0f
         (subFallback.background as GradientDrawable).cornerRadius = dp(20).toFloat()
         sub.background = rounded(Color.BLACK, dp(if (mini) 12 else 20).toFloat())
-        if (mainLocal) layoutCardAvatar(avatarCard.getChildAt(0), cardWidth, cardHeight)
-        else layoutCardAvatar(avatarCard.getChildAt(0), w, mediaHeight, primary = true)
+        if (mainLocal) layoutCardAvatar(servicePortrait, cardWidth, cardHeight)
+        else layoutCardAvatar(servicePortrait, w, mediaHeight, primary = true)
         cardOverlay.place(cardX, cardY, cardWidth, cardHeight)
         val fullCard = !mini && !probe && showCall
         val canSwap = fullCard && state["canSwapVideo"] == true

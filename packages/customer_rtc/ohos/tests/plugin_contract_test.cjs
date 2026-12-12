@@ -245,6 +245,25 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     cameraEnabled: false, speaker: false, quality: 'hd', bindingFailed: true});
   assert.deepEqual([rendered.canControl, rendered.muted, rendered.cameraEnabled, rendered.speaker, rendered.quality, rendered.bindingFailed],
     [true, true, false, false, 'hd', true]);
+  // Drive the same snapshot channel used by the app, including reopen and role swaps.
+  for (const [primaryVideo, cameraEnabled, miniRemoteVideo, mode, showsCallSurface, expectedRole, cardAvatar] of [
+    ['local',  false, true,  'full', true,  'local',  undefined],
+    ['local',  true,  true,  'full', true,  null,     undefined],
+    ['remote', true,  false, 'full', true,  'remote', undefined],
+    ['local',  true,  false, 'full', true,  null,     'remote'],
+    ['local',  false, false, 'full', true,  'local',  'remote'],
+    ['remote', false, false, 'full', true,  'remote', 'local'],
+    ['remote', false, true,  'full', true,  null,     'local'],
+    ['remote', false, false, 'mini', true,  null,     'remote'],
+    ['remote', false, false, 'full', false, null,     'local'],
+  ]) {
+    await invoke(mixed, 'updatePresentation', {sessionId: 'live', primaryVideo, cameraEnabled,
+      miniRemoteVideo, mode, showsCallSurface});
+    assert.equal(rendered.cardAvatarRole, cardAvatar);
+    for (const role of ['local', 'remote']) {
+      assert.equal(rendered.showsCameraOffBackground(role), role === expectedRole);
+    }
+  }
   for (const action of ['toggleMuted', 'toggleCamera', 'switchCamera', 'toggleSpeaker', 'toggleQuality', 'setQualitySd', 'setQualityHd', 'swapVideo', 'rebindVideo']) {
     host.action(ticket, 'live', action);
     assert.deepEqual(events.at(-1), {type: 'presentationAction', sessionId: 'live', action});

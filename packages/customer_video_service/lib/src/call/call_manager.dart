@@ -177,18 +177,9 @@ class CallManager extends SessionNotifier {
       trackStates[MediaTrack.localAudio]?.activity != TrackActivity.failed;
   bool get canToggleOrientation =>
       hasWindow && !_mini && showsCallSurface && _phase != CallPhase.ending;
-  bool get _remoteForcedPrimary {
-    final track = trackStates[MediaTrack.remoteVideo];
-    // Agora REMOTE_VIDEO_STATE_STOPPED / REMOTE_VIDEO_STATE_REASON_REMOTE_MUTED.
-    return !_cameraEnabled ||
-        (track?.activity == TrackActivity.stopped && track?.reason == 5);
-  }
-
-  bool get canSwapVideo =>
-      canToggleOrientation && !_probe && !_remoteForcedPrimary;
-  VideoRole get primaryVideo => _remoteForcedPrimary
-      ? VideoRole.remote
-      : (_session?.primaryVideo ?? _callMedia.primaryVideo);
+  bool get canSwapVideo => canToggleOrientation && !_probe;
+  VideoRole get primaryVideo =>
+      _session?.primaryVideo ?? _callMedia.primaryVideo;
 
   void swapVideo() {
     if (!canSwapVideo) return;

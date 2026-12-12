@@ -89,6 +89,17 @@ export class HostSnapshot {
     return this.timedCard && this.miniRemoteVideo;
   }
 
+  showsCameraOffBackground(role: string): boolean {
+    return this.mode === 'full' && this.showsCallSurface && role === this.primaryVideo &&
+      (role === 'local' ? !this.cameraEnabled : !this.miniRemoteVideo);
+  }
+
+  get cardAvatarRole(): string | undefined {
+    if (this.mode === 'mini') return this.cardShowsVideo ? undefined : 'remote';
+    if (this.primaryVideo === 'remote') return this.cameraEnabled ? undefined : 'local';
+    return this.miniRemoteVideo ? undefined : 'remote';
+  }
+
   constructor(call?: MethodCall) {
     if (!call) { return; }
     this.sessionId = call.argument('sessionId') as string ?? '';

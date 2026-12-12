@@ -442,12 +442,42 @@ void main() {
       expect(tester.element(secondary), same(originalInset));
       await manager.setCameraEnabled(false);
       await tester.pump();
-      expect(find.bySemanticsLabel('用户头像'), findsOneWidget);
+      final userAvatar = find.bySemanticsLabel('用户头像');
+      final cameraBackdrop = find.byWidgetPredicate((widget) =>
+          widget is DecoratedBox &&
+          widget.decoration is BoxDecoration &&
+          (widget.decoration as BoxDecoration).image?.image ==
+              const AssetImage('assets/call_camera_off_background.jpg',
+                  package: 'customer_video_service'));
+      final avatarCard = find.byWidgetPredicate((w) {
+        if (w is! DecoratedBox || w.decoration is! BoxDecoration) return false;
+        final g = (w.decoration as BoxDecoration).gradient;
+        return g is LinearGradient &&
+            g.colors.first == const Color(0xFF70C2BE) &&
+            g.colors.last == const Color(0xFF53908D);
+      });
+      expect(userAvatar, findsOneWidget);
       expect(agentAvatar, findsNothing);
+      expect(cameraBackdrop, findsNothing);
+      expect(tester.getRect(avatarCard), tester.getRect(primary));
+      expect(find.descendant(of: avatarCard, matching: clock), findsOneWidget);
+      expect(tester.getCenter(userAvatar).dx, tester.getCenter(primary).dx);
       transport.emit('mediaTrackState', session,
           {'track': 'remoteVideo', 'uid': 23, 'state': 0, 'reason': 5});
       await tester.pump();
+      expect(tester.getRect(cameraBackdrop), tester.getRect(secondary));
       expect(tester.getCenter(agentAvatar).dx, closeTo(callSize.width / 2, 1));
+      await tester.tap(find.bySemanticsLabel('切换到本机主画面'));
+      await tester.pump();
+      expect(tester.getRect(cameraBackdrop), tester.getRect(primary));
+      expect(tester.getRect(avatarCard), tester.getRect(secondary));
+      expect(tester.getCenter(userAvatar), tester.getCenter(primary));
+      await manager.setCameraEnabled(true);
+      await tester.pump();
+      expect(cameraBackdrop, findsNothing);
+      expect(tester.getRect(avatarCard), tester.getRect(secondary));
+      await tester.tap(find.bySemanticsLabel('切换到对方主画面'));
+      await tester.pump();
       transport.emit('mediaTrackState', session,
           {'track': 'remoteVideo', 'uid': 23, 'state': 2, 'reason': 0});
       transport.emit('remoteVideo', session, {'uid': 23});

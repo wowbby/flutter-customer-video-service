@@ -75,7 +75,7 @@ final class HostCallOverlay: UIView {
   private var dismissToast: DispatchWorkItem?
   private let statusBarShade = CAGradientLayer(), homeIndicatorShade = CAGradientLayer()
   private let insetChrome = UIButton(type: .custom), insetGradient = CAGradientLayer(), insetTime = UILabel()
-  private let primaryPlaceholder = UIView(), primaryGradient = CAGradientLayer(), primaryAvatar = UIImageView()
+  private let primaryPlaceholder = UIView(), primaryBackground = UIImageView(), primaryAvatar = UIImageView()
   private let insetAvatar = UIImageView(), waitingBackground = UIImageView(), waitingLabel = UILabel(), status = UILabel()
   private let miniCard = UIButton(type: .custom), cardGradient = CAGradientLayer()
   private let cardBorder = callCardBorder(), insetBorder = callCardBorder()
@@ -155,8 +155,10 @@ final class HostCallOverlay: UIView {
                             UIColor(red: 83.0/255, green: 144.0/255, blue: 141.0/255, alpha: 1).cgColor]
     primaryPlaceholder.accessibilityIdentifier = "customer_rtc.primaryPlaceholder"
     primaryPlaceholder.isUserInteractionEnabled = false
-    primaryGradient.colors = insetGradient.colors
-    primaryPlaceholder.layer.addSublayer(primaryGradient)
+    primaryBackground.image = imageAsset("call_camera_off_background.jpg")
+    primaryBackground.contentMode = .scaleAspectFill
+    primaryBackground.clipsToBounds = true
+    primaryPlaceholder.addSubview(primaryBackground)
     primaryPlaceholder.addSubview(primaryAvatar)
     panel.addSubview(primaryPlaceholder)
     insetPlaceholder.backgroundColor = .black
@@ -409,13 +411,10 @@ final class HostCallOverlay: UIView {
     waitingLabel.attributedText = NSAttributedString(string: waitText, attributes: [.paragraphStyle: paragraph])
     insetPlaceholder.isHidden = mini || waiting || probe || (localPrimary ? remoteCardHasVideo : cameraEnabled)
     primaryPlaceholder.isHidden = !regularControls || probe || (localPrimary ? cameraEnabled : remoteCardHasVideo)
-    primaryPlaceholder.backgroundColor = localPrimary ? .black : .clear
-    primaryGradient.isHidden = localPrimary
     primaryAvatar.isHidden = localPrimary
     let userPlaceholder = localPrimary ? primaryPlaceholder : insetPlaceholder
     if localAvatar.superview !== userPlaceholder { userPlaceholder.addSubview(localAvatar) }
     localAvatar.isHidden = cameraEnabled || !regularControls || probe
-    insetGradient.isHidden = !localPrimary
     insetAvatar.isHidden = !localPrimary
     insetChrome.isHidden = mini || waiting || probe
     insetChrome.isEnabled = !insetChrome.isHidden && snapshot["canSwapVideo"] as? Bool == true
@@ -473,7 +472,6 @@ final class HostCallOverlay: UIView {
     else if snapshot["needsToken"] as? Bool == true { notice = "通话授权需要更新" }
     else if probe { notice = "窗口交互测试 · 无音视频" }
     else if phase == "reconnecting" { notice = "网络重连中" }
-    else if surface && !hasRemoteVideo && phase != "connected" { notice = "等待对端画面" }
     else { notice = nil }
     status.text = notice ?? (mini ? (surface ? "视频通话" : waitingLabel.text) : nil)
     status.isHidden = compactCard || status.text == nil
@@ -607,9 +605,9 @@ final class HostCallOverlay: UIView {
     secondary.layer.cornerRadius = mini ? 8 : 20 * cardScale
     insetPlaceholder.frame = sideFrame
     let userBounds = localPrimary ? b : insetPlaceholder.bounds
-    let avatarSize = min(localPrimary ? 100 : 58, userBounds.width, userBounds.height)
+    let avatarSize = min(localPrimary ? 100 : 58 * cardScale, userBounds.width, userBounds.height)
     localAvatar.bounds.size = CGSize(width: avatarSize, height: avatarSize)
-    localAvatar.center = CGPoint(x: userBounds.midX, y: userBounds.midY)
+    localAvatar.center = CGPoint(x: userBounds.midX, y: localPrimary ? userBounds.midY : 64 * cardScale)
     localAvatar.layer.cornerRadius = avatarSize / 2
     insetChrome.frame = sideFrame
     insetPlaceholder.layer.cornerRadius = 20 * cardScale
@@ -620,7 +618,7 @@ final class HostCallOverlay: UIView {
     CATransaction.setDisableActions(true)
     gradient.frame = shade.bounds
     insetGradient.frame = insetPlaceholder.bounds
-    primaryGradient.frame = b
+    primaryBackground.frame = b
     CATransaction.commit()
     let inset: CGFloat = 12
     let clockWidth = min(169, max(0, safe.width - 140))

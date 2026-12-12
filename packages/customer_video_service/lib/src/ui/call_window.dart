@@ -538,9 +538,11 @@ class _CallPanelState extends State<_CallPanel> {
         final full = !waiting && !mini;
         final timedInset =
             inset && full && controller.miniElapsedDuration != null;
-        final remoteUnavailable = !state.probe &&
-            role == VideoRole.remote &&
-            !controller.miniRemoteVideo;
+        final local = role == VideoRole.local;
+        final showPlaceholder = !widget.compactCard &&
+            !waiting &&
+            !state.probe &&
+            (local ? !state.media.cameraEnabled : !controller.miniRemoteVideo);
         // The role key and the path to the native view stay fixed as the two
         // sibling layers change paint order and bounds.
         return videoPosition(
@@ -555,23 +557,25 @@ class _CallPanelState extends State<_CallPanel> {
                     child: video(role)),
                 if (timedInset)
                   _PeerVideoCard(controller: controller, role: role)
-                else if (!widget.compactCard && !waiting && remoteUnavailable)
-                  if (inset)
+                else if (showPlaceholder)
+                  if (inset && !local)
                     const _AvatarPreview()
                   else
-                    const DecoratedBox(
-                        decoration: BoxDecoration(gradient: _agentCardGradient),
-                        child: Center(child: _ServiceAvatar(size: 100)))
-                else if (!widget.compactCard &&
-                    !waiting &&
-                    !state.probe &&
-                    role == VideoRole.local &&
-                    !state.media.cameraEnabled)
-                  ColoredBox(
-                      color: const Color(0xFF273434),
+                    DecoratedBox(
+                      decoration: inset
+                          ? const BoxDecoration(gradient: _agentCardGradient)
+                          : const BoxDecoration(
+                              image: DecorationImage(
+                              image: AssetImage(
+                                  'assets/call_camera_off_background.jpg',
+                                  package: 'customer_video_service'),
+                              fit: BoxFit.cover,
+                            )),
                       child: Center(
-                          child:
-                              _LocalAvatar(path: controller.localAvatarPath))),
+                          child: local
+                              ? _LocalAvatar(path: controller.localAvatarPath)
+                              : const _ServiceAvatar(size: 100)),
+                    ),
                 if (full && !inset)
                   const DecoratedBox(
                       decoration: BoxDecoration(
