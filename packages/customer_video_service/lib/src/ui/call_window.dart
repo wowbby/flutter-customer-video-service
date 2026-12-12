@@ -425,7 +425,7 @@ class _CallPanelState extends State<_CallPanel> {
     final waitLabel =
         state.phase == CallPhase.ending || state.phase == CallPhase.reconnecting
             ? phase
-            : controller.queueLabel ??
+            : controller.waitingLabel ??
                 options.phaseLabelBuilder?.call(state) ??
                 '等待坐席接听，请稍等…';
     final quality = switch (state.media.quality) {

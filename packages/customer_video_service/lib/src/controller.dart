@@ -114,6 +114,9 @@ class VideoServiceController extends SessionNotifier
   Duration? get miniElapsedDuration => _manager.miniElapsedDuration;
   bool get miniRemoteVideo => _manager.miniRemoteVideo;
   String? get queueLabel => _manager.queueLabel;
+
+  /// Queue or assignment text for the waiting view, null for its default label.
+  String? get waitingLabel => _manager.waitingLabel;
   bool get callViewRotated => _manager.rotated;
   bool get canToggleOrientation => _manager.canToggleOrientation;
   VideoRole get primaryVideo => _manager.primaryVideo;
@@ -128,14 +131,20 @@ class VideoServiceController extends SessionNotifier
     _manager.toggleOrientation();
   }
 
-  /// Either field may be omitted. Pass neither to clear the queue display.
-  void updateQueue(
-      {required String sessionId, int? peopleAhead, Duration? estimatedWait}) {
+  /// Pass neither position nor estimate to clear the queue display.
+  /// [agentAssigned] changes the waiting text only when [peopleAhead] is zero.
+  void updateQueue({
+    required String sessionId,
+    int? peopleAhead,
+    Duration? estimatedWait,
+    bool agentAssigned = false,
+  }) {
     _checkOpen();
     _manager.updateQueue(
         sessionId: sessionId,
         peopleAhead: peopleAhead,
-        estimatedWait: estimatedWait);
+        estimatedWait: estimatedWait,
+        agentAssigned: agentAssigned);
   }
 
   void updateBusinessState(

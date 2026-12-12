@@ -233,6 +233,56 @@ void main() {
     expect(controller.state.media.controlsReady, isTrue);
   });
 
+  test(
+      'only an explicitly assigned agent changes the zero-position waiting label',
+      () async {
+    configure();
+    const assigned = '已分配坐席，等待接听中…';
+    const queued = '排队中，前面还有1人，预计等待约5分钟，请耐心等待…';
+    final id = await controller.beginWaiting();
+    controller.updateQueue(sessionId: id, agentAssigned: true);
+    expect(controller.waitingLabel, isNull);
+    controller.updateQueue(sessionId: id, peopleAhead: 1, agentAssigned: true);
+    expect(controller.queueLabel, queued);
+    expect(latestPresentation()['queueLabel'], queued);
+    controller.updateQueue(sessionId: id, peopleAhead: 0);
+    expect(controller.waitingLabel, isNull);
+    controller.updateQueue(sessionId: id, peopleAhead: 0, agentAssigned: true);
+    expect(controller.state.queue!.status, CallQueueStatus.none);
+    expect(controller.state.businessState, CallBusinessState.requested);
+    expect(controller.connectedDuration, isNull);
+    expect(controller.queueLabel, isNull);
+    expect(controller.waitingLabel, assigned);
+    expect(latestPresentation()['queueLabel'], assigned);
+    final callCount = native.calls.length;
+    controller.updateQueue(sessionId: id, peopleAhead: 0, agentAssigned: true);
+    expect(native.calls, hasLength(callCount));
+    controller.minimize();
+    expect(latestPresentation()['queueLabel'], assigned);
+    controller.restore();
+    expect(latestPresentation()['queueLabel'], assigned);
+    controller.updateQueue(sessionId: id);
+    expect(controller.state.queue!.status, CallQueueStatus.unknown);
+    expect(latestPresentation()['queueLabel'], isNull);
+    controller.updateQueue(sessionId: id, peopleAhead: 0, agentAssigned: true);
+    await controller.admit(sessionId: id, credentials: settings);
+    expect(controller.waitingLabel, assigned);
+    await controller.acceptCall(sessionId: id);
+    expect(controller.waitingLabel, isNull);
+    expect(latestPresentation()['queueLabel'], isNull);
+    await controller.hangup();
+
+    final next = await controller.beginWaiting();
+    controller.updateQueue(
+        sessionId: next, peopleAhead: 0, agentAssigned: true);
+    final ending = controller.hangup();
+    expect(controller.waitingLabel, isNull);
+    expect(latestPresentation()['queueLabel'], isNull);
+    await ending;
+    await controller.beginWaiting();
+    expect(controller.waitingLabel, isNull);
+  });
+
   testWidgets('waiting survives two minutes without starting RTC',
       (tester) async {
     configure(preview: true);

@@ -193,6 +193,10 @@ class CallManager extends SessionNotifier {
 
   CallQueueState? get queue => _session?.queue;
   String? get queueLabel => queue?.label;
+  String? get waitingLabel =>
+      queue?.status == CallQueueStatus.none && _session!.agentAssigned
+          ? '已分配坐席，等待接听中…'
+          : queueLabel;
 
   void toggleOrientation() {
     if (!canToggleOrientation) return;
@@ -211,22 +215,30 @@ class CallManager extends SessionNotifier {
     _notify();
   }
 
-  void updateQueue(
-      {required String sessionId, int? peopleAhead, Duration? estimatedWait}) {
+  void updateQueue({
+    required String sessionId,
+    int? peopleAhead,
+    Duration? estimatedWait,
+    bool agentAssigned = false,
+  }) {
     _requireSession(sessionId);
     if (_probe || businessState == CallBusinessState.accepted) {
       throw const CallException(CallErrorCode.invalidArgument);
     }
     // An already-running poll may arrive after the host has admitted this session.
-    if (_session!.admission != null) return;
+    final session = _session!;
+    if (session.admission != null) return;
     final next = CallQueueState.fromPosition(
         peopleAhead: peopleAhead, estimatedWait: estimatedWait);
-    if (next.status == queue?.status &&
+    final assigned = agentAssigned && next.status == CallQueueStatus.none;
+    if (assigned == session.agentAssigned &&
+        next.status == queue?.status &&
         next.peopleAhead == queue?.peopleAhead &&
         next.estimatedWait == queue?.estimatedWait) {
       return;
     }
-    _session!.queue = next;
+    session.queue = next;
+    session.agentAssigned = assigned;
     _notify();
   }
 
@@ -1070,7 +1082,7 @@ class CallManager extends SessionNotifier {
       'miniRemoteVideo': miniRemoteVideo,
       'businessState': businessState.name,
       'acceptedAtMs': acceptedAt?.millisecondsSinceEpoch,
-      'queueLabel': queueLabel,
+      'queueLabel': waitingLabel,
       'localAvatarPath': localAvatarPath,
       'rotated': rotated,
       'canToggleOrientation': canToggleOrientation,
@@ -1165,6 +1177,7 @@ class _CallSession {
   }
 
   CallQueueState? queue;
+  bool agentAssigned = false;
   bool rotated = false;
   bool systemCallRinging = false;
   int ringGeneration = 0;

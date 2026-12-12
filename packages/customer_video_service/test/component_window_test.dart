@@ -358,6 +358,14 @@ void main() {
           findsOneWidget);
       expect(find.text('通话时长'), findsNothing);
       manager.updateQueue(
+          sessionId: session, peopleAhead: 0, agentAssigned: true);
+      await tester.pump();
+      expect(find.text('已分配坐席，等待接听中…'), findsOneWidget);
+      expect(waitLabel, findsNothing);
+      manager.updateQueue(sessionId: session, peopleAhead: 0);
+      await tester.pump();
+      expect(waitLabel, findsOneWidget);
+      manager.updateQueue(
           sessionId: session,
           peopleAhead: 1,
           estimatedWait: const Duration(minutes: 5));
