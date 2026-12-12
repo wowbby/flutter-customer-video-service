@@ -253,9 +253,16 @@ export struct CustomerRtcOverlay {
   endControl() {
     this.actionButton($r('app.media.call_end'), 'hangup')
   }
+  private serviceAvatarDiameter(): number {
+    return Math.min(100, this.panelHeight() * 0.19);
+  }
   @Builder
-  avatar(diameter: number) {
-    Image($r('app.media.service_avatar')).width(diameter).height(diameter)
+  avatar(fixedDiameter?: number) {
+    // The subwindow can still be zero-sized when the builder runs. Read the
+    // panel size in the image attributes so ArkUI tracks subsequent resizes.
+    Image($r('app.media.service_avatar'))
+      .width(fixedDiameter ?? this.serviceAvatarDiameter())
+      .height(fixedDiameter ?? this.serviceAvatarDiameter())
       .scale({ x: 1.295, y: 1.295 }).objectFit(ImageFit.Contain).accessibilityText('客服头像')
   }
   @Builder
@@ -275,7 +282,7 @@ export struct CustomerRtcOverlay {
   waiting() {
     Stack({ alignContent: Alignment.Center }) {
       Column({ space: 20 }) {
-        this.avatar(Math.min(100, this.panelHeight() * 0.19))
+        this.avatar()
         Text(this.state.queueLabel || '等待坐席接听，请稍等…').fontSize(13).lineHeight(18).fontColor(Color.White)
           .textAlign(TextAlign.Center).width(Math.min(187.5, this.panelWidth() * 0.86))
       }.position({ x: '50%', y: this.panelHeight() < 360 ? 48 : Math.max(54,this.viewportHeight * 250 / 812 - this.insetY) })
@@ -481,7 +488,7 @@ export struct CustomerRtcOverlay {
           if (role === 'local') {
             this.personalAvatar(this.isInset(role) ? Math.min(58, this.secondaryWidth() * 0.7) : Math.min(100, this.panelHeight() * 0.19))
           } else {
-            this.avatar(Math.min(100, this.panelHeight() * 0.19))
+            this.avatar()
           }
         }.width('100%').height('100%').backgroundColor('#1D2626')
       }
