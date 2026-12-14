@@ -197,10 +197,14 @@ class VideoServiceController extends SessionNotifier
   }
 
   /// Admit only the currently waiting call. Repeated admission shares its result.
+  /// [initialCameraFacing] overrides the waiting request's camera for this join.
   Future<CallStartResult> admit(
-      {required String sessionId, required CallCredentials credentials}) {
+      {required String sessionId,
+      required CallCredentials credentials,
+      CameraFacing? initialCameraFacing}) {
     _checkOpen();
-    return _manager.admit(sessionId, credentials);
+    return _manager.admit(sessionId, credentials,
+        initialCameraFacing: initialCameraFacing);
   }
 
   /// Accepted means SDK request acceptance, never business acceptance or media.

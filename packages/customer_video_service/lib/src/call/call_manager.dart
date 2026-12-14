@@ -335,7 +335,8 @@ class CallManager extends SessionNotifier {
     }
   }
 
-  Future<CallStartResult> admit(String id, CallCredentials credentials) async {
+  Future<CallStartResult> admit(String id, CallCredentials credentials,
+      {CameraFacing? initialCameraFacing}) async {
     _requireSession(id);
     final session = _session!;
     if (!session.canAdmit) {
@@ -350,12 +351,12 @@ class CallManager extends SessionNotifier {
     }
     final result = Completer<CallStartResult>();
     session.admission = result.future;
-    result.complete(_admit(session, credentials));
+    result.complete(_admit(session, credentials, initialCameraFacing));
     return result.future;
   }
 
-  Future<CallStartResult> _admit(
-      _CallSession session, CallCredentials credentials) async {
+  Future<CallStartResult> _admit(_CallSession session,
+      CallCredentials credentials, CameraFacing? initialCameraFacing) async {
     try {
       if (transport is SystemCallMonitor) await checkSystemCallAvailable();
       if (!_isCurrent(session)) return _startResult(session, cancelled: true);
@@ -366,15 +367,17 @@ class CallManager extends SessionNotifier {
       }
       _notify();
       if (!_isCurrent(session)) return _startResult(session, cancelled: true);
-      return await _join(session, credentials);
+      return await _join(session, credentials,
+          initialCameraFacing: initialCameraFacing);
     } catch (error) {
       return _startFailure(session, error);
     }
   }
 
-  Future<CallStartResult> _join(
-      _CallSession session, CallCredentials settings) async {
+  Future<CallStartResult> _join(_CallSession session, CallCredentials settings,
+      {CameraFacing? initialCameraFacing}) async {
     final id = session.context.sessionId;
+    final cameraFacing = initialCameraFacing ?? session.mediaOptions.cameraFacing;
     settings.validate();
     identity = settings.identity;
     _expectedPeer = settings.expectedPeerUid;
@@ -387,8 +390,7 @@ class CallManager extends SessionNotifier {
       'token': settings.token.trim(),
       'uid': settings.uid,
       if (_expectedPeer != null) 'expectedPeerUid': _expectedPeer,
-      if (_callMedia.cameraFacing != null)
-        'cameraFacing': _callMedia.cameraFacing!.name,
+      if (cameraFacing != null) 'cameraFacing': cameraFacing.name,
       if (quality != null) 'videoQuality': quality!.name,
     }).timeout(const Duration(seconds: 45));
     if (!_isCurrent(session)) return _startResult(session, cancelled: true);

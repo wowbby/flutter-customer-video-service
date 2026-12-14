@@ -323,6 +323,28 @@ void main() {
     await controller.hangup();
   });
 
+  test('admission selects the first camera for this join only', () async {
+    configure();
+    final id = await controller.beginWaiting();
+    await controller.admit(
+        sessionId: id,
+        credentials: settings,
+        initialCameraFacing: CameraFacing.front);
+    await controller.admit(
+        sessionId: id,
+        credentials: settings,
+        initialCameraFacing: CameraFacing.rear);
+    final joins = native.calls.where((c) => c.$1 == 'join');
+    expect(joins.single.$2['cameraFacing'], 'front');
+    expect(joins.single.$2['videoQuality'], 'sd');
+    expect(native.calls.where((c) => c.$1 == 'switchCamera'), isEmpty);
+
+    await controller.hangup();
+    final next = await controller.beginWaiting();
+    await controller.admit(sessionId: next, credentials: settings);
+    expect(joins.last.$2['cameraFacing'], 'rear');
+  });
+
   test(
       'duplicates join once and a cancelled in-flight admission cannot revive or affect the next session',
       () async {
