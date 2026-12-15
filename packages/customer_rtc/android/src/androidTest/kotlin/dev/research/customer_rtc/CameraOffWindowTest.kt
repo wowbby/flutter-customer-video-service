@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -15,6 +16,54 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CameraOffWindowTest {
+    @Test fun cancelledMiniDragDocksWithoutRestoring() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        var result: Result<Unit> = Result.success(Unit)
+        instrumentation.runOnMainSync { result = runCatching { verifyMiniDrag(instrumentation.targetContext) } }
+        result.getOrThrow()
+    }
+
+    internal fun verifyMiniDrag(context: Context) {
+        val root = FrameLayout(context)
+        val actions = mutableListOf<String>()
+        val presenter = NativeCallWindow(root) { _, action -> actions.add(action) }
+        fun show(session: String) {
+            presenter.update(mapOf("sessionId" to session, "mode" to "mini", "awaitingAnswer" to true),
+                SystemClock.elapsedRealtime())
+            root.measure(View.MeasureSpec.makeMeasureSpec(context.pixels(360), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(context.pixels(700), View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+        }
+        try {
+            root.layout(0, 0, context.pixels(360), context.pixels(700))
+            show("first")
+            val panel = root.getChildAt(0)
+            val card = visibleTree(panel).single { it.contentDescription == "等待接听，恢复全屏" }
+            val right = panel.translationX
+            val time = SystemClock.uptimeMillis()
+            fun touch(action: Int, x: Float = right) {
+                val event = MotionEvent.obtain(time, SystemClock.uptimeMillis(), action, x, 20f, 0)
+                try { card.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            touch(MotionEvent.ACTION_DOWN)
+            touch(MotionEvent.ACTION_MOVE, root.width / 4f)
+            assertEquals(root.width / 4f, panel.translationX, 1f)
+            touch(MotionEvent.ACTION_CANCEL)
+            assertEquals(context.pixels(16).toFloat(), panel.translationX, 1f)
+            touch(MotionEvent.ACTION_DOWN)
+            touch(MotionEvent.ACTION_CANCEL)
+            touch(MotionEvent.ACTION_DOWN)
+            show("next")
+            touch(MotionEvent.ACTION_UP)
+            assertTrue(actions.isEmpty())
+            touch(MotionEvent.ACTION_DOWN)
+            touch(MotionEvent.ACTION_UP)
+            assertEquals(listOf("restore"), actions)
+        } finally {
+            presenter.close()
+        }
+    }
+
     @Test fun cameraFallbacksFollowThePrimaryRoleWithoutCoveringLiveVideo() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         var result: Result<Unit> = Result.success(Unit)
@@ -35,7 +84,7 @@ class CameraOffWindowTest {
         }
         fun show(primary: String, local: Boolean, remote: Boolean, mode: String = "full"): List<View> {
             presenter.update(mapOf("sessionId" to "test", "mode" to mode, "primaryVideo" to primary,
-                "showsCallSurface" to true, "cameraEnabled" to local, "remoteVideo" to remote,
+                "showsCallSurface" to true, "canControl" to true, "cameraEnabled" to local, "remoteVideo" to remote,
                 "miniRemoteVideo" to remote, "connectedDurationMs" to 1000), SystemClock.elapsedRealtime())
             layout()
             return visibleTree(root)
@@ -57,6 +106,7 @@ class CameraOffWindowTest {
 
             val localOff = show("remote", local = false, remote = true)
             assertTrue(backgrounds(localOff).isEmpty())
+            assertFalse(localOff.single { it.contentDescription == "翻转摄像头" }.isEnabled)
             val inset = userCard(localOff)
             assertTrue(inset.width < width && inset.height < height)
             val colors = Bitmap.createBitmap(inset.width, inset.height, Bitmap.Config.ARGB_8888)
@@ -70,6 +120,7 @@ class CameraOffWindowTest {
 
             val remoteOff = show("remote", local = true, remote = false)
             checkPrimaryBlur(remoteOff)
+            assertTrue(remoteOff.single { it.contentDescription == "翻转摄像头" }.isEnabled)
             assertTrue(remoteOff.none { it.contentDescription == "本机摄像头已关闭" })
             checkPrimaryBlur(show("remote", local = false, remote = false))
             val swapped = show("local", local = false, remote = false)

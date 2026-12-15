@@ -827,7 +827,9 @@ class _CallPanelState extends State<_CallPanel> {
           label: '翻转摄像头',
           icon: _CallGlyph.flip,
           small: small,
-          onTap: canControl ? () => _run(controller.switchCamera) : null),
+          onTap: canControl && media.cameraEnabled
+              ? () => _run(controller.switchCamera)
+              : null),
     ];
     final firstRow = [
       _CallControl(

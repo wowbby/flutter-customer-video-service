@@ -333,6 +333,7 @@ internal class NativeCallWindow(
     private var downY = 0f
     private var startX = 0f
     private var startY = 0f
+    private var dragTarget: View? = null
     private var dragged = false
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private val rootLayout = View.OnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
@@ -413,7 +414,7 @@ internal class NativeCallWindow(
         state["phase"] == "ending" -> "正在结束通话"
         state["canRefreshToken"] == true || state["errorCode"] == "tokenRefreshFailed" -> "通话连接异常"
         state["bindingFailed"] == true -> "视频画面加载失败"
-        state["phase"] == "reconnecting" -> "正在重连"
+        state["phase"] == "reconnecting" -> "网络重连中"
         state["errorCode"] != null -> state["controlErrorLabel"] as? String ?: "操作未成功"
         else -> null
     }
@@ -443,12 +444,14 @@ internal class NativeCallWindow(
             x = null
             y = null
             dockRight = null
+            dragTarget = null
             legacyPeerBase = null
             menuCover.visibility = View.GONE
         }
         sessionId = id
         state = snapshot
         mini = state["mode"] != "full"
+        if (!mini) dragTarget = null
         val durationMs = (state["connectedDurationMs"] as? Number)?.toLong()
         // After the seat answers, all visible clocks use the same business duration.
         val duration = (durationMs ?: (state["miniElapsedMs"] as? Number)?.toLong())?.coerceAtLeast(0)
@@ -470,8 +473,11 @@ internal class NativeCallWindow(
     }
 
     private fun drag(view: View, event: MotionEvent): Boolean {
+        if (!mini || sessionId == null) return true
+        if (event.actionMasked != MotionEvent.ACTION_DOWN && dragTarget !== view) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                dragTarget = view
                 downX = event.rawX
                 downY = event.rawY
                 startX = panel.translationX
@@ -489,11 +495,17 @@ internal class NativeCallWindow(
                     placePanel()
                 }
             }
-            MotionEvent.ACTION_UP -> if (dragged) {
-                val midpoint = (root.width - root.paddingLeft - root.paddingRight) / 2
-                dockRight = panel.translationX + panel.width / 2 > midpoint
-                placePanel()
-            } else view.performClick()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                dragTarget = null
+                if (dragged) {
+                    dragged = false
+                    val midpoint = (root.width - root.paddingLeft - root.paddingRight) / 2
+                    dockRight = panel.translationX + panel.width / 2 > midpoint
+                    placePanel()
+                } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    view.performClick()
+                }
+            }
         }
         return true
     }
@@ -804,7 +816,7 @@ internal class NativeCallWindow(
         mic.bind(if (activeMic) "麦克风已开" else "麦克风已关", canControl, activeMic)
         camera.bind(if (activeCam) "摄像头已开" else "摄像头已关", canControl, activeCam)
         val audioLabel = when (state["audioRoute"]) {
-            "bluetooth" -> "蓝牙耳机"
+            "bluetooth" -> "蓝牙设备"
             "wired" -> "有线耳机"
             "earpiece" -> "听筒已开"
             else -> if (speakerActive) "扬声器已开" else "扬声器已关"
@@ -830,6 +842,7 @@ internal class NativeCallWindow(
 
     private fun clear() {
         sessionId = null
+        dragTarget = null
         updateNetworkToast(0, false)
         updateLocalAvatar(null)
         updateClock(null)

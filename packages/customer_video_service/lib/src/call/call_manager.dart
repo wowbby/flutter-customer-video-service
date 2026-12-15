@@ -113,7 +113,8 @@ class CallManager extends SessionNotifier {
   bool get hasWindow => _sessionId != null;
   bool get isProbe => _probe;
   bool get isMini => _mini;
-  bool get rotated => _session?.rotated ?? false;
+  // The mini card stays upright without changing the call's full-screen choice.
+  bool get rotated => !_mini && (_session?.rotated ?? false);
   bool get showsCallSurface =>
       _probe ||
       connectedDuration != null ||
@@ -378,7 +379,8 @@ class CallManager extends SessionNotifier {
   Future<CallStartResult> _join(_CallSession session, CallCredentials settings,
       {CameraFacing? initialCameraFacing}) async {
     final id = session.context.sessionId;
-    final cameraFacing = initialCameraFacing ?? session.mediaOptions.cameraFacing;
+    final cameraFacing =
+        initialCameraFacing ?? session.mediaOptions.cameraFacing;
     settings.validate();
     identity = settings.identity;
     _expectedPeer = settings.expectedPeerUid;
@@ -707,7 +709,6 @@ class CallManager extends SessionNotifier {
 
   void minimize() {
     if (hasWindow) {
-      _session!.rotated = false;
       _mini = true;
       _notify();
     }
@@ -738,7 +739,12 @@ class CallManager extends SessionNotifier {
   Future<void> setVideoQuality(VideoQuality value) => _control(
       'setVideoQuality', {'quality': value.name}, () => quality = value);
   Future<void> rebindVideo() => _control('rebindVideo', {}, () {});
-  Future<void> switchCamera() => _control('switchCamera', {}, () {});
+  Future<void> switchCamera() async {
+    // A native tap can arrive after the camera-off command has completed.
+    if (controlsReady && !cameraEnabled) return;
+    await _control('switchCamera', {}, () {});
+  }
+
   Future<void> renewToken(String token) async {
     if (token.trim().isEmpty) throw ArgumentError('emptyToken');
     final id = _sessionId;

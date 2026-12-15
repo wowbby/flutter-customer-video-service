@@ -97,6 +97,7 @@ final class HostCallOverlay: UIView {
   private let waitingMinimizeIcon = callIcon("minimize_wait", size: 24)
   private var mini = true, localPrimary = false, waiting = true, rotated = false
   private var dragPosition: CGPoint?
+  private weak var activePan: UIPanGestureRecognizer?
   private var callStartUptime: TimeInterval?, frozenDuration: TimeInterval?
   private var timer: Timer?
   private(set) var sessionId: String?
@@ -346,11 +347,13 @@ final class HostCallOverlay: UIView {
       updateNetworkToast(mask: 0, announce: false)
       updateLocalAvatar(path: nil)
       dragPosition = nil
+      activePan = nil
       qualityBackdrop.isHidden = true
     }
     sessionId = id
     isHidden = id == nil
     mini = snapshot["mode"] as? String == "mini"
+    if !mini { activePan = nil }
     accessibilityViewIsModal = isFullScreenCall
     if wasFullScreen != isFullScreenCall { onFullScreenChanged?(isFullScreenCall) }
     rotated = !mini && snapshot["rotated"] as? Bool == true
@@ -446,7 +449,7 @@ final class HostCallOverlay: UIView {
     flip.configure("翻转摄像头", active: false)
     for button in [mic, speaker, camera, flip] {
       button.isHidden = !regularControls
-      button.isEnabled = canControl
+      button.isEnabled = canControl && (button !== flip || cameraEnabled)
     }
     orientation.isHidden = !regularControls
     orientation.isEnabled = snapshot["canToggleOrientation"] as? Bool == true
@@ -696,10 +699,14 @@ final class HostCallOverlay: UIView {
   private func changeMode() { send(mini ? "restore" : "minimize") }
   @objc private func tapVideo() { if mini { changeMode() } }
   @objc private func pan(_ pan: UIPanGestureRecognizer) {
-    guard pan.state == .began || pan.state == .changed || pan.state == .ended else { return }
-    let delta = pan.translation(in: self)
+    guard mini, sessionId != nil else { return }
+    if pan.state == .began { activePan = pan }
+    guard activePan === pan else { return }
+    let finished = pan.state == .ended || pan.state == .cancelled
+    if finished { activePan = nil }
+    let delta = pan.state == .cancelled ? .zero : pan.translation(in: self)
     pan.setTranslation(.zero, in: self)
-    moveMini(by: delta, dock: pan.state == .ended)
+    moveMini(by: delta, dock: finished)
   }
 
   func moveMini(by delta: CGPoint, dock: Bool) {

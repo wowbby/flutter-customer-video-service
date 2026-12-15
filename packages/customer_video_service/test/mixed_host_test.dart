@@ -177,12 +177,18 @@ void main() {
     transport.emit('presentationAction', id, {'action': 'toggleOrientation'});
     expect(view()['rotated'], false);
     controller.restore();
+    expect(view()['rotated'], true);
+    controller.minimize();
+    transport.emit('presentationAction', id, {'action': 'restore'});
+    expect(view()['rotated'], true);
     transport.emit('presentationAction', id, {'action': 'setQualityHd'});
     await Future<void>.delayed(Duration.zero);
     expect(controller.state.media.quality, VideoQuality.hd);
     expect(view()['canToggleOrientation'], true);
     await controller.hangup();
     expect(view()['connectedDurationMs'], isNull);
+    await controller.startCall();
+    expect(view()['rotated'], false);
   });
 
   test(
@@ -453,6 +459,27 @@ void main() {
     expect(controller.state.media.trackStates[MediaTrack.remoteVideo], isNull);
   });
 
+  test('a disabled camera ignores delayed and direct flip requests', () async {
+    controller = VideoServiceController(
+        transport: transport,
+        credentialsProvider: (_) async => settings,
+        lifecycleSource: CallLifecycleSource.nativeHost);
+    final id = (await controller.startCall()).sessionId;
+    void flip() =>
+        transport.emit('presentationAction', id, {'action': 'switchCamera'});
+    final flips = transport.calls.where((call) => call.$1 == 'switchCamera');
+    await controller.setCameraEnabled(false);
+    flip();
+    await Future<void>.delayed(Duration.zero);
+    await controller.switchCamera();
+    expect(flips, isEmpty);
+    expect(controller.state.media.cameraEnabled, false);
+    await controller.setCameraEnabled(true);
+    flip();
+    await Future<void>.delayed(Duration.zero);
+    expect(flips, hasLength(1));
+  });
+
   test('native media commands target only the active, ready session', () async {
     controller = VideoServiceController(
         transport: transport,
@@ -465,10 +492,10 @@ void main() {
     expect(transport.calls.where((c) => c.$1 == 'setMuted'), isEmpty);
     for (final entry in {
       'toggleMuted': 'setMuted',
+      'switchCamera': 'switchCamera',
       'toggleCamera': 'setCameraEnabled',
       'toggleSpeaker': 'setSpeaker',
       'toggleQuality': 'setVideoQuality',
-      'switchCamera': 'switchCamera',
       'rebindVideo': 'rebindVideo',
     }.entries) {
       transport.emit('presentationAction', id, {'action': entry.key});

@@ -124,7 +124,7 @@ export struct CustomerRtcOverlay {
     if (this.state.probe) { return '窗口测试 · 无媒体'; }
     if (this.state.phase === 'ending') { return '正在结束通话'; }
     if (this.state.phase === 'connected') { return '视频通话'; }
-    if (this.state.phase === 'reconnecting') { return '正在重连'; }
+    if (this.state.phase === 'reconnecting') { return '网络重连中'; }
     return '等待连接';
   }
   private clamp(value: number, max: number): number { return Math.max(0, Math.min(value, max)); }
@@ -204,9 +204,9 @@ export struct CustomerRtcOverlay {
     return this.state.showsCallSurface ? '挂断' : '取消';
   }
   private speakerLabel(): string {
-    if (this.state.audioRoute === 'bluetooth') { return '蓝牙耳机'; }
+    if (this.state.audioRoute === 'bluetooth') { return '蓝牙设备'; }
     if (this.state.audioRoute === 'wired') { return '有线耳机'; }
-    if (this.state.audioRoute === 'earpiece') { return '听筒'; }
+    if (this.state.audioRoute === 'earpiece') { return '听筒已开'; }
     return this.state.speaker ? '扬声器已开' : '扬声器已关';
   }
   private hasNotice(): boolean {
@@ -230,6 +230,7 @@ export struct CustomerRtcOverlay {
   }
   private controlEnabled(action: string): boolean {
     if (action === 'toggleOrientation') { return this.state.canToggleOrientation; }
+    if (action === 'switchCamera') { return this.state.canControl && this.state.cameraEnabled; }
     if (action === 'hangup') {
       return !this.state.restartRequired && (this.state.phase !== 'ending' || this.state.errorCode === 'cleanupFailed');
     }

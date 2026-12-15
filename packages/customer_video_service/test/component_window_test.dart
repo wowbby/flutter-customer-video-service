@@ -47,7 +47,8 @@ void main() {
         if (method == 'switchCamera') throw PlatformException(code: 'sdk_-7');
         return null;
       };
-      await expectLater(controller.switchCamera(), throwsA(isA<CallException>()));
+      await expectLater(
+          controller.switchCamera(), throwsA(isA<CallException>()));
       await tester.pump();
       expect(find.text('摄像头切换失败'), findsOneWidget);
       expect(find.textContaining('sdkError'), findsNothing);
@@ -516,6 +517,10 @@ void main() {
       expect(tester.element(secondary), same(originalInset));
       await manager.setCameraEnabled(false);
       await tester.pump();
+      InkWell flipControl() => tester.widget<InkWell>(find
+          .ancestor(of: find.text('翻转摄像头'), matching: find.byType(InkWell))
+          .first);
+      expect(flipControl().onTap, isNull);
       final userAvatar = find.bySemanticsLabel('用户头像');
       final cameraBackdrop = find.byWidgetPredicate((widget) =>
           widget is DecoratedBox &&
@@ -548,6 +553,7 @@ void main() {
       expect(tester.getCenter(userAvatar), tester.getCenter(primary));
       await manager.setCameraEnabled(true);
       await tester.pump();
+      expect(flipControl().onTap, isNotNull);
       expect(cameraBackdrop, findsNothing);
       expect(tester.getRect(avatarCard), tester.getRect(secondary));
       await tester.tap(find.bySemanticsLabel('切换到对方主画面'));
@@ -645,6 +651,12 @@ void main() {
       expect(manager.callViewRotated, isFalse);
       expect(manager.state.windowMode, CallWindowMode.mini);
       expect(tester.element(primary), same(originallyMounted));
+      await tester.tap(activeCard);
+      await tester.pump();
+      expect(manager.callViewRotated, isTrue);
+      expect(find.text('切换竖屏'), findsOneWidget);
+      expect(tester.element(primary), same(originallyMounted));
+      expect(tester.element(secondary), same(originalInset));
       expect(tester.takeException(), isNull);
     } finally {
       await manager.hangup();

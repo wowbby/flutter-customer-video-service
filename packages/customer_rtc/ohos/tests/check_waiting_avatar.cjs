@@ -38,6 +38,26 @@ const runtime = {
 };
 vm.runInNewContext(js, runtime);
 
+test('only the local camera and media readiness control camera flipping', () => {
+  const state = {canControl: true, cameraEnabled: false};
+  const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {state: {value: state}});
+  assert.equal(view.controlEnabled('switchCamera'), false);
+  assert.equal(view.controlEnabled('toggleCamera'), true);
+  state.cameraEnabled = true;
+  assert.equal(view.controlEnabled('switchCamera'), true);
+  state.canControl = false;
+  assert.equal(view.controlEnabled('switchCamera'), false);
+});
+
+test('call route and reconnection labels match the other hosts', () => {
+  const state = {audioRoute: 'bluetooth', phase: 'reconnecting'};
+  const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {state: {value: state}});
+  assert.equal(view.controlLabel('toggleSpeaker'), '蓝牙设备');
+  state.audioRoute = 'earpiece';
+  assert.equal(view.controlLabel('toggleSpeaker'), '听筒已开');
+  assert.equal(view.label(), '网络重连中');
+});
+
 // A new full-screen overlay can start at zero, or at the old compact card's height.
 for (const initialHeight of [0, 150]) test(`waiting avatar follows layout from ${initialHeight} vp`, () => {
   const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {
