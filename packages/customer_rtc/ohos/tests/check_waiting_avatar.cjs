@@ -12,14 +12,29 @@ assert.ok(process.argv[2], 'Pass the compiled CustomerRtcOverlay.ts from the Hvi
 const js = ts.transpileModule(fs.readFileSync(process.argv[2], 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }
 }).outputText;
-const Image = {
-  create() {}, scale() {}, objectFit() {}, accessibilityText() {},
-  width(value) { this.w = value; },
-  height(value) { this.h = value; }
-};
+function component(attributes) {
+  return {
+    create(value) { this.value = value; },
+    pop() {},
+    width(value) { this.w = value; },
+    height(value) { this.h = value; },
+    ...attributes
+  };
+}
+const Image = component({
+  scale() {}, objectFit() {}, accessibilityText() {}, aspectRatio() {}, colorFilter() {}
+});
+const Column = component({
+  constraintSize() {}, alignItems() {}, enabled() {}, opacity() {}, accessibilityText() {}, onClick() {}
+});
+const Stack = component({linearGradient() {}, borderRadius() {}});
+const Text = component({
+  fontColor() {}, fontSize() {}, maxFontSize() {}, minFontSize() {}, lineHeight() {}, maxLines() {}, textAlign() {}
+});
 const runtime = {
   exports: {}, require: () => ({}), ViewPU: class {}, Image, ImageFit: {},
-  Stack: {pop() {}}, Column: {pop() {}}, Text: {pop() {}}
+  Stack, Column, Text, Color: {}, TextAlign: {}, HorizontalAlign: {}, Alignment: {},
+  ViewStackProcessor: {visualState() {}}
 };
 vm.runInNewContext(js, runtime);
 
@@ -41,4 +56,55 @@ for (const initialHeight of [0, 150]) test(`waiting avatar follows layout from $
     updateAvatar(1, false);
     assert.deepEqual([Image.w, Image.h], [diameter, diameter], `avatar after resize to ${height} vp`);
   }
+});
+
+// Reuse the compiled closures across state changes and resizes, just as ArkUI
+// does. A changing label or active icon must not move the other controls.
+const actions = {
+  toggleMuted: [{muted: false}, {muted: true}],
+  toggleSpeaker: [
+    {speaker: true, audioRoute: 'speaker'},
+    {speaker: false, audioRoute: 'earpiece'},
+    {speaker: false, audioRoute: 'bluetooth'}
+  ],
+  toggleCamera: [{cameraEnabled: true}, {cameraEnabled: false}],
+  hangup: [{showsCallSurface: true}, {showsCallSurface: false}],
+  switchCamera: [{canControl: true}, {canControl: false}],
+  toggleOrientation: [{canToggleOrientation: true}, {canToggleOrientation: false}]
+};
+for (const [action, states] of Object.entries(actions)) test(`${action} keeps its column and icon size`, () => {
+  const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {
+    state: {value: {mode: 'full', showsCallSurface: true, canControl: true, canToggleOrientation: true}},
+    widthVp: {value: 375, writable: true},
+    heightVp: {value: 700, writable: true}
+  });
+  const updates = [];
+  view.observeComponentCreation2 = update => updates.push(update);
+  view.actionButton({}, action);
+  let initial = true;
+  const labels = new Set();
+  for (const [width, height, rotated] of [[375, 700, false], [300, 320, false], [375, 700, true], [375, 700, false]]) {
+    view.widthVp = width;
+    view.heightVp = height;
+    view.state.rotated = rotated;
+    const panelWidth = rotated ? height : width;
+    const compact = (rotated ? width : height) < 340;
+    const icon = compact ? 20 : 27.5;
+    const circle = compact ? 36 : 55;
+    for (const state of states) {
+      Object.assign(view.state, state);
+      for (const element of [Column, Stack, Image, Text]) element.w = element.h = undefined;
+      updates.forEach((update, index) => update(index + 1, initial));
+      initial = false;
+      assert.deepEqual({
+        column: Column.w, gap: Column.value.space, icon: [Image.w, Image.h],
+        circle: [Stack.w, Stack.h], label: [Text.w, Text.h]
+      }, {
+        column: Math.min(327, panelWidth) / 3, gap: compact ? 3 : 8, icon: [icon, icon],
+        circle: [circle, circle], label: ['100%', 18]
+      }, `${action} at ${width}x${height} vp, rotated=${rotated}, ${JSON.stringify(state)}`);
+      labels.add(Text.value);
+    }
+  }
+  if (action !== 'switchCamera') assert.ok(labels.size >= states.length, 'expected distinct control labels');
 });

@@ -90,6 +90,7 @@ class CallManager extends SessionNotifier {
       hasWindow &&
       _phase != CallPhase.ending;
   bool _controlBusy = false;
+  Timer? _busyFeedbackDelay;
   bool _disposed = false;
   int? _remoteUid;
   bool _remoteVideo = false;
@@ -683,7 +684,7 @@ class CallManager extends SessionNotifier {
           _remoteUid = null;
           _remoteVideo = false;
           _needsToken = false;
-          _controlBusy = false;
+          _clearControlBusy();
           _failure = session.terminalError;
           if (!_ended.isClosed) _ended.add(summary);
         }
@@ -771,6 +772,12 @@ class CallManager extends SessionNotifier {
     _notify();
   }
 
+  void _clearControlBusy() {
+    _busyFeedbackDelay?.cancel();
+    _busyFeedbackDelay = null;
+    _controlBusy = false;
+  }
+
   Future<void> _control(
       String method, Map<String, Object?> values, VoidCallback apply) async {
     final id = _sessionId;
@@ -782,6 +789,16 @@ class CallManager extends SessionNotifier {
           recovery: CallRecovery.retryOperation);
     }
     _controlBusy = true;
+    // Keep the command lock immediate. Avoid sending a full disabled overlay
+    // ahead of every fast SDK command on HarmonyOS.
+    if (nativeHost && defaultTargetPlatform.name == 'ohos') {
+      _busyFeedbackDelay = Timer(const Duration(milliseconds: 120), () {
+        _busyFeedbackDelay = null;
+        if (_sessionId == id && controlsReady && !_disposed) {
+          _syncPresentation();
+        }
+      });
+    }
     _notify();
     try {
       await transport.invoke(method, {'sessionId': id, ...values}).timeout(
@@ -797,7 +814,7 @@ class CallManager extends SessionNotifier {
       throw failure;
     } finally {
       if (_sessionId == id) {
-        _controlBusy = false;
+        _clearControlBusy();
         _notify();
       }
     }
@@ -1093,7 +1110,8 @@ class CallManager extends SessionNotifier {
       'localWeak': localWeak,
       'remoteWeak': remoteWeak,
       'restartRequired': failure?.recovery == CallRecovery.restartRequired,
-      'canControl': controlsReady && !_controlBusy,
+      'canControl':
+          controlsReady && (!_controlBusy || _busyFeedbackDelay != null),
       'muted': muted,
       'cameraEnabled': cameraEnabled,
       'speaker': speakerActive,
@@ -1132,6 +1150,7 @@ class CallManager extends SessionNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _busyFeedbackDelay?.cancel();
     _joinTimer?.cancel();
     unawaited(_subscription.cancel());
     // App owner normally awaits hangup; this also covers engine/UI teardown.

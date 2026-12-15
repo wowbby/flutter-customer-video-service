@@ -37,10 +37,13 @@ const telephony = {
   }
 };
 let routeDevice = 2;
-const audio = {DeviceFlag:{OUTPUT_DEVICES_FLAG:1}, StreamUsage:{STREAM_USAGE_VOICE_COMMUNICATION:1}, DeviceType:{SPEAKER:1, EARPIECE:2, BLUETOOTH_SCO:3},
-  getAudioManager: () => ({getRoutingManager: () => ({getDevicesSync: () => [{deviceType:routeDevice}]}), getStreamManager: () => ({getCurrentAudioRendererInfoArraySync: () => [
-    {rendererInfo:{usage:1}, deviceDescriptors:[{deviceType:routeDevice}]}
-  ]})})};
+const renderers = (...devices) => devices.map(deviceType => ({rendererInfo:{usage:1}, deviceDescriptors:[{deviceType}]}));
+let readRenderers = async () => renderers(routeDevice);
+const audio = {DeviceFlag:{OUTPUT_DEVICES_FLAG:1}, StreamUsage:{STREAM_USAGE_VOICE_COMMUNICATION:1}, DeviceType:{SPEAKER:1, EARPIECE:2, BLUETOOTH_SCO:3, WIRED_HEADSET:4},
+  getAudioManager: () => ({getRoutingManager: () => ({getDevicesSync: () => [{deviceType:routeDevice}]}), getStreamManager: () => ({
+    getCurrentAudioRendererInfoArraySync: () => renderers(routeDevice),
+    getCurrentAudioRendererInfoArray: () => readRenderers()
+  })})};
 const native = {
   RtcEngine: { destroy: () => destroy(), create: config => create(config) },
   ChannelMediaOptions: class {}, LogConfig: class {}, RtcEngineConfig: class {},
@@ -84,9 +87,95 @@ function safeError(error, code, operation, recovery, sdkCode) {
   assert.equal(JSON.stringify([error.message, ...error.details]).includes('private'), false);
   return true;
 }
+async function testSpeakerRoute() {
+  const actions = [], routes = [], reads = [];
+  const plugin = active('route', engine({
+    setEnableSpeakerphone: enabled => { actions.push(enabled); return 0; },
+    adjustPlaybackSignalVolume: () => 0
+  }));
+  const toggle = enabled => invoke(plugin, 'setSpeaker', {sessionId:'route', enabled});
+  plugin.sink = {success: event => { if (event.get('type') === 'audioRoute') routes.push(event.get('route')); }};
+  const initialRead = readRenderers;
+  readRenderers = () => new Promise(resolve => reads.push(resolve));
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    plugin.lastAudioRoute = 'earpiece';
+    await toggle(true);
+    assert.equal(reads.length, 1, 'sample immediately without blocking the method result on AudioKit');
+    reads.shift()(renderers(2));
+    await wait(100);
+    assert.deepEqual(routes, [], 'do not claim speaker success while AudioKit still reports earpiece');
+    reads.shift()(renderers(1));
+    await wait(10);
+    assert.deepEqual(routes, ['speaker'], 'route confirmation need not wait for RTC stats');
+    assert.deepEqual(actions, [true], 'retry only observation, never the command');
+
+    await toggle(false);
+    const stale = reads.shift();
+    await toggle(true);
+    reads.shift()(renderers(3));
+    stale(renderers(2));
+    await wait(100);
+    assert.deepEqual(routes, ['speaker','bluetooth'], 'a stale command must not overwrite headset output');
+    assert.equal(reads.length, 0, 'do not poll a headset');
+
+    await toggle(true);
+    const beforeHeadset = reads.shift();
+    routeDevice = audio.DeviceType.WIRED_HEADSET;
+    plugin.handlers('route', plugin.generation).onRtcStats();
+    routeDevice = audio.DeviceType.EARPIECE;
+    beforeHeadset(renderers(1));
+    await wait(10);
+    assert.deepEqual(routes, ['speaker','bluetooth','wired'], 'preserve the newer headset observation from stats');
+
+    await toggle(true);
+    const oldSession = reads.shift();
+    ++plugin.generation;
+    oldSession(renderers(1));
+    await wait(10);
+    assert.equal(plugin.lastAudioRoute, 'wired', 'ignore a prior generation of the same session id');
+    await toggle(true);
+    const interrupted = reads.shift();
+    plugin.phoneChanged('route', 'ringing');
+    const actionCount = actions.length;
+    await toggle(false);
+    interrupted(renderers(1));
+    plugin.handlers('route', plugin.generation).onRtcStats();
+    await wait(10);
+    assert.equal(actions.length, actionCount, 'the dialer owns audio');
+    assert.equal(reads.length, 0);
+    assert.deepEqual(routes, ['speaker','bluetooth','wired']);
+    plugin.phoneRang = false;
+    plugin.audioRestorePending = true;
+    await toggle(true);
+    assert.equal(actions.length, actionCount);
+    assert.equal(reads.length, 0, 'deferred audio restoration also suppresses observation');
+    plugin.audioRestorePending = false;
+
+    let samples = 0;
+    readRenderers = async () => [[], renderers(1, 2)][samples++] ?? renderers(2);
+    await toggle(true);
+    await wait(750);
+    assert.equal(samples, 4, 'stop after a short bounded series of observations');
+    assert.deepEqual(routes, ['speaker','bluetooth','wired','earpiece'], 'missing output is not a route change');
+    assert.equal(actions.length, actionCount + 1);
+    plugin.engine.setEnableSpeakerphone = () => -11;
+    const beforeError = samples;
+    await assert.rejects(toggle(false), error => safeError(error, 'sdkError', 'setSpeaker', 'retryOperation', -11));
+    assert.equal(samples, beforeError, 'do not start observation on SDK failure');
+    plugin.engine.setEnableSpeakerphone = () => 0;
+    readRenderers = async () => { throw new Error('observation unavailable'); };
+    await toggle(true);
+    await wait(10);
+    assert.equal(plugin.lastAudioRoute, 'earpiece', 'keep the last observation when AudioKit is unavailable');
+  } finally {
+    readRenderers = initialRead;
+  }
+}
 // A dangling promise alone does not keep Node alive. Fail if a plugin method never replies.
 const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); process.exit(1); }, 10000);
 (async () => {
+  await testSpeakerRoute();
   const {CallWindowBars} = load('CallWindowBars', {'@kit.ArkUI': {}});
   const barCalls = [], original = {statusBarColor: '#ff663322', statusBarContentColor: '#ff010203'};
   const hostWindow = {getWindowProperties: () => ({isLayoutFullScreen: false}), getWindowSystemBarProperties: () => original,
@@ -742,5 +831,5 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     e => safeError(e, 'cleanup_failed', 'join', 'restartRequired'));
   assert.equal(creates, 2);
 
-  console.log('PASS: cleanup, stale events, permission cancellation, selected-peer subscription, media settings, mixed-host handoff and system phone call conflicts');
+  console.log('PASS: cleanup, stale events, permission cancellation, selected-peer subscription, media settings, mixed-host handoff, speaker route confirmation and system phone call conflicts');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline));

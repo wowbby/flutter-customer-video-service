@@ -40,6 +40,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   private remoteUid: number = 0;
   private expectedPeerUid: number = 0;
   private lastAudioRoute: string = '';
+  private routeCheckEpoch: number = 0;
   private phone: SystemCallMonitor = new SystemCallMonitor();
   private phoneEndedId: string = '';
   private pendingPhoneEnd: string = '';
@@ -157,7 +158,11 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           this.rtcEvent(id, generation, 'networkQuality', new Map<string, Object>([['uid', uid], ['txQuality', txQuality], ['rxQuality', rxQuality]]));
         }
       },
-      onRtcStats: () => { if (this.current(id, generation)) { this.reportAudioRoute(id, generation); } },
+      onRtcStats: () => {
+        if (this.current(id, generation) && !this.phoneRang && !this.audioRestorePending) {
+          this.reportAudioRoute(id, generation);
+        }
+      },
       onLocalVideoStateChanged: (source, state, reason) => {
         if (source === Constants.VideoSourceType.CAMERA_PRIMARY) {
           this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([['track', 'localVideo'], ['state', state], ['reason', reason]]));
@@ -282,6 +287,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         else { this.phone.stop(); }
       }
     } else if (state === 'ringing') {
+      ++this.routeCheckEpoch;
       this.phoneRang = true;
       if (this.session === id && this.pending) {
         this.stopSession('system_call_busy').catch(() => {});
@@ -353,13 +359,30 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     }
     return state === 'ringing' || this.phoneRang;
   }
-  private reportAudioRoute(id: string, generation: number): void {
+  private currentRouteCheck(id: string, generation: number, epoch: number): boolean {
+    return this.current(id, generation) && epoch === this.routeCheckEpoch && !this.phoneRang && !this.audioRestorePending;
+  }
+  // Agora returns before the OS necessarily switches output. Observe, never reapply,
+  // at approximately 0, 40, 120 and 280 ms. Periodic stats remain the fallback.
+  private async refreshSpeakerRoute(id: string, generation: number, epoch: number, attempt: number = 0): Promise<void> {
+    if (!this.currentRouteCheck(id, generation, epoch)) { return; }
+    try {
+      const sample = await audio.getAudioManager().getStreamManager().getCurrentAudioRendererInfoArray();
+      if (!this.currentRouteCheck(id, generation, epoch)) { return; }
+      this.reportAudioRoute(id, generation, sample);
+      if (epoch === this.routeCheckEpoch && attempt < 3) {
+        setTimeout(() => { this.refreshSpeakerRoute(id, generation, epoch, attempt + 1); }, 40 << attempt);
+      }
+    } catch (_) {} // AudioKit observation is optional, independent of the SDK command result.
+  }
+  private reportAudioRoute(id: string, generation: number, sample?: audio.AudioRendererChangeInfoArray): void {
     // This HAR has no routing delegate. Query the OS's current communication renderers;
     // report a route only when their output device is unambiguous.
     try {
-      const streams = audio.getAudioManager().getStreamManager().getCurrentAudioRendererInfoArraySync()
-        .filter((stream) => stream.rendererInfo.usage === audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION ||
-          stream.rendererInfo.usage === audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION);
+      const renderers = sample ?? audio.getAudioManager().getStreamManager().getCurrentAudioRendererInfoArraySync();
+      const streams = renderers.filter((stream) =>
+        stream.rendererInfo.usage === audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION ||
+        stream.rendererInfo.usage === audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION);
       let route = '';
       for (const stream of streams) {
         for (const device of stream.deviceDescriptors) {
@@ -378,11 +401,21 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         }
       }
       if (!route) { route = 'other'; }
+      // The renderer can disappear briefly or list both outputs while switching.
+      if (sample && route === 'other') { return; }
+      // A periodic sample can also confirm the switch or detect a headset
+      // before an older async read returns. Invalidate any outstanding probes.
+      if (route === (this.userSpeaker ? 'speaker' : 'earpiece') || route === 'wired' || route === 'bluetooth') {
+        ++this.routeCheckEpoch;
+      }
       if (route !== this.lastAudioRoute) {
         this.lastAudioRoute = route;
         this.rtcEvent(id, generation, 'audioRoute', new Map<string, Object>([['route', route]]));
       }
-    } catch (_) { this.lastAudioRoute = ''; } // Route introspection is optional on older OS versions.
+    } catch (_) {
+      // Route introspection is optional on older OS versions.
+      if (!sample) { this.lastAudioRoute = ''; }
+    }
   }
   private encoder(quality: string): VideoEncoderConfiguration {
     if (quality !== 'hd' && quality !== 'sd') { throw new Error('invalid_arguments'); }
@@ -465,8 +498,10 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         case 'switchCamera': this.check(engine.switchCamera()); break;
         case 'setSpeaker': {
           const speaker = this.booleanArgument(call, 'enabled');
-          if (!this.phoneRang && !this.audioRestorePending) { this.check(engine.setEnableSpeakerphone(speaker)); }
+          const held = this.phoneRang || this.audioRestorePending;
+          if (!held) { this.check(engine.setEnableSpeakerphone(speaker)); }
           this.userSpeaker = speaker;
+          if (!held) { this.refreshSpeakerRoute(id, this.generation, ++this.routeCheckEpoch); }
           break;
         }
         case 'renewToken': {

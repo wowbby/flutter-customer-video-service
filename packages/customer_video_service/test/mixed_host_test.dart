@@ -19,6 +19,49 @@ void main() {
     await transport.stream.close();
   });
 
+  // Stock Flutter does not include the HarmonyOS target.
+  for (final platform in TargetPlatform.values.where((p) => p.name == 'ohos')) {
+    testWidgets('HarmonyOS coalesces short controls and protects slow ones',
+        (tester) async {
+      controller = VideoServiceController(
+          transport: transport,
+          lifecycleSource: CallLifecycleSource.nativeHost,
+          credentialsProvider: (_) async => settings);
+      final id = (await controller.startCall()).sessionId;
+      Map<String, Object?> view() =>
+          transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+      void tap() =>
+          transport.emit('presentationAction', id, {'action': 'toggleMuted'});
+      transport.calls.clear();
+      tap();
+      tap();
+      await tester.pump();
+      expect(
+          transport.calls.map((c) => c.$1), ['setMuted', 'updatePresentation']);
+      expect(view()['muted'], true);
+      expect(view()['canControl'], true);
+
+      final command = Completer<Object?>();
+      transport.handler =
+          (m, _) => m == 'setMuted' ? command.future : Future.value();
+      tap();
+      transport.emit('audioRoute', id, {'route': 'earpiece'});
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(view()['audioRoute'], 'earpiece');
+      expect(view()['canControl'], true);
+      await tester.pump(const Duration(milliseconds: 30));
+      expect(view()['canControl'], false);
+      tap();
+      expect(transport.calls.where((c) => c.$1 == 'setMuted'), hasLength(2));
+      command.completeError(PlatformException(code: 'sdk_-7'));
+      await tester.pump();
+      expect(view()['muted'], true);
+      expect(view()['canControl'], true);
+      expect(view()['errorCode'], isNotNull);
+      await controller.hangup();
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+
   test('native and Flutter speaker toggles follow the observed output',
       () async {
     controller = VideoServiceController(

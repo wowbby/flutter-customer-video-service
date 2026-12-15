@@ -48,6 +48,7 @@ export struct CustomerRtcOverlay {
   ]);
   @State private viewportWidth: number = 190;
   @State private viewportHeight: number = 250;
+  @State private layoutReady: boolean = false;
   @State private systemBottom: number = 0;
   private viewportX: number = 0;
   private viewportY: number = 0;
@@ -235,18 +236,31 @@ export struct CustomerRtcOverlay {
     }
     return this.state.canControl;
   }
+  private controlsWidth(): number { return Math.min(327, this.panelWidth()); }
+  private controlDiameter(): number { return this.panelHeight() < 340 ? 36 : 55; }
+  private controlIconSize(): number { return this.panelHeight() < 340 ? 20 : 27.5; }
+  private controlBottom(): number {
+    return this.panelHeight() < 340 ? 4 : Math.max(6, 39 - (this.viewportHeight - this.insetY - this.heightVp));
+  }
   @Builder
   actionButton(icon: Resource, action: string) {
-    Column({ space: this.panelHeight() < 340 ? 3 : (this.state.showsCallSurface ? 8 : 10) }) {
+    // Keep the same column and icon bounds across route, mute and camera changes.
+    Column({ space: this.panelHeight() < 340 ? 3 : 8 }) {
       Stack({alignContent: Alignment.Center}) {
-        Image(icon).width(this.panelHeight() < 340 ? 20 : 27.5).aspectRatio(1)
+        Image(icon).width(this.controlIconSize()).height(this.controlIconSize())
           .objectFit(ImageFit.Contain).colorFilter(this.activeControl(action) ? this.darkIcon : this.whiteIcon)
-      }.width(this.panelHeight() < 340 ? 36 : (action === 'hangup' && !this.state.showsCallSurface ? 65 : 55)).height(this.panelHeight() < 340 ? 36 : (action === 'hangup' && !this.state.showsCallSurface ? 65 : 55))
+      }.width(this.controlDiameter()).height(this.controlDiameter())
         .linearGradient({ angle: 149, colors: action === 'hangup'
           ? [['#E6FF5360', 0.17], ['#FFFF3141', 0.87]] : (this.activeControl(action) ? [['#F0FFFFFF', 0], ['#F0FFFFFF', 1]] : [['#4DFFFFFF', 0], ['#4DFFFFFF', 1]]) }).borderRadius(33)
-      Text(this.controlLabel(action)).fontColor(Color.White).fontSize(13).lineHeight(18).maxLines(1)
-    }.constraintSize({ minWidth: 54, minHeight: 44 }).alignItems(HorizontalAlign.Center)
-      .enabled(this.controlEnabled(action)).opacity(this.controlEnabled(action) ? 1 : 0.52).accessibilityText(this.controlLabel(action))
+      Text(this.controlLabel(action)).width('100%').height(18).textAlign(TextAlign.Center)
+        .fontColor(Color.White).maxFontSize(13).minFontSize(10).lineHeight(18).maxLines(1)
+    }.width(this.controlsWidth() / 3).alignItems(HorizontalAlign.Center)
+      .enabled(this.controlEnabled(action)).accessibilityText(this.controlLabel(action))
+      .stateStyles({
+        normal: { .opacity(1) },
+        pressed: { .opacity(0.72) },
+        disabled: { .opacity(0.52) }
+      })
       .onClick(() => this.send(action))
   }
   @Builder
@@ -287,7 +301,7 @@ export struct CustomerRtcOverlay {
           .textAlign(TextAlign.Center).width(Math.min(187.5, this.panelWidth() * 0.86))
       }.position({ x: '50%', y: this.panelHeight() < 360 ? 48 : Math.max(54,this.viewportHeight * 250 / 812 - this.insetY) })
         .markAnchor({ x: '50%', y: 0 })
-      Column() { this.endControl() }.position({ x: '50%', y: this.panelHeight() - (this.panelHeight() < 360 ? 12 : Math.max(6, 50 - (this.viewportHeight - this.insetY - this.heightVp))) })
+      Column() { this.endControl() }.position({ x: '50%', y: this.panelHeight() - this.controlBottom() })
         .markAnchor({ x: '50%', y: '100%' })
     }.width('100%').height('100%')
   }
@@ -333,13 +347,13 @@ export struct CustomerRtcOverlay {
         this.actionButton($r('app.media.call_mic'), 'toggleMuted')
         this.actionButton($r('app.media.call_speaker'), 'toggleSpeaker')
         this.actionButton($r('app.media.call_camera'), 'toggleCamera')
-      }.width('100%').justifyContent(FlexAlign.SpaceAround)
+      }.width('100%')
       Row() {
         this.actionButton($r('app.media.call_rotate'), 'toggleOrientation')
         this.endControl()
         this.actionButton($r('app.media.call_flip'), 'switchCamera')
-      }.width('100%').justifyContent(FlexAlign.SpaceAround)
-    }.width(Math.min(327, this.panelWidth())).padding({ top: 8, bottom: this.panelHeight() < 340 ? 4 : Math.max(6, 39 - (this.viewportHeight - this.insetY - this.heightVp)) })
+      }.width('100%')
+    }.width(this.controlsWidth()).padding({ top: 8, bottom: this.controlBottom() })
   }
   @Builder
   fullChrome() {
@@ -354,7 +368,7 @@ export struct CustomerRtcOverlay {
     }
     Row() {
       Button() {
-        Image(this.state.showsCallSurface ? $r('app.media.call_minimize') : $r('app.media.call_minimize_wait')).width(24).height(24).colorFilter(this.whiteIcon)
+        Image($r('app.media.call_minimize')).width(24).height(24).colorFilter(this.whiteIcon)
       }.type(ButtonType.Circle).backgroundColor(Color.Transparent).width(44).height(44).accessibilityText('缩小窗口').onClick(() => this.send('minimize'))
       Blank()
       if (this.state.showsCallSurface && !this.state.probe) {
@@ -364,10 +378,10 @@ export struct CustomerRtcOverlay {
               .fontSize(15).fontColor(Color.White)
             Image($r('app.media.call_quality_arrow')).width(9).height(9).colorFilter(this.whiteIcon)
           }
-        }.backgroundColor(Color.Transparent).accessibilityText('选择清晰度')
+        }.width(84).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText('选择清晰度')
           .enabled(this.state.canControl).onClick(() => { this.qualityMenuOpen = true; })
       }
-    }.width('100%').position({x: 0, y: this.state.showsCallSurface && !this.state.probe ? this.headerTop() : 0})
+    }.width('100%').position({x: 0, y: this.headerTop()})
     if (this.state.showsCallSurface) {
       Column() {
         Text(this.state.connectedDurationMs >= 0 ? this.state.durationLabel(this.now) :
@@ -551,7 +565,9 @@ export struct CustomerRtcOverlay {
                   colors: [['#B3000000', 0], ['#00000000', 0.186], ['#00000000', 0.645], ['#B3000000', 1]]})
                   .hitTestBehavior(HitTestMode.Transparent)
               }
-              Stack({ alignContent: Alignment.Center }) { this.fullChrome() }
+              Stack({ alignContent: Alignment.Center }) {
+                if (this.layoutReady) { this.fullChrome() }
+              }
                 .width(this.panelWidth()).height(this.panelHeight())
                 .position({x: this.safeX(), y: this.safeY()}).hitTestBehavior(HitTestMode.Transparent)
             }
@@ -592,6 +608,7 @@ export struct CustomerRtcOverlay {
         this.viewportY = Number(area.globalPosition.y);
         this.viewportWidth = Number(area.width); this.viewportHeight = Number(area.height);
         this.updateViewport();
+        this.layoutReady = this.viewportWidth > 0 && this.viewportHeight > 0;
       })
   }
 }
