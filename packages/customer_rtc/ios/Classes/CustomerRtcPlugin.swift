@@ -59,6 +59,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   private var desiredSpeaker = true
   private var observers = [NSObjectProtocol]()
   private var overlay: HostCallOverlay?
+  private var onAdmissionLoading: ((String?) -> Void)?
   private weak var boundLocal: UIView?
   private weak var boundRemote: UIView?
   private var localBound = false
@@ -232,9 +233,18 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   /// UIKit owns the system bars. Let the host select its call or business-page
   /// appearance when the attached overlay enters or leaves full-screen mode.
   @objc public func attachPresentation(to container: UIView, onFullScreenChanged: ((Bool) -> Void)?) {
+    attachPresentation(to: container, onAdmissionLoading: nil, onFullScreenChanged: onFullScreenChanged)
+  }
+
+  /// The host owns the optional progress indicator. A nil session removes it.
+  public func attachPresentation(to container: UIView, onAdmissionLoading: ((String?) -> Void)?,
+                                 onFullScreenChanged: ((Bool) -> Void)?) {
     precondition(Thread.isMainThread)
     if let existing = overlay, existing.superview === container {
       container.bringSubviewToFront(existing)
+      self.onAdmissionLoading?(nil)
+      self.onAdmissionLoading = onAdmissionLoading
+      displayPresentation(announceWeak: false)
       existing.onFullScreenChanged = onFullScreenChanged
       onFullScreenChanged?(existing.isFullScreenCall)
       return
@@ -247,10 +257,25 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     }
     container.addSubview(view)
     overlay = view
-    view.display(presentation, receivedAt: presentationReceivedAt, announceWeak: false)
+    self.onAdmissionLoading = onAdmissionLoading
+    displayPresentation(announceWeak: false)
     view.onFullScreenChanged = onFullScreenChanged
     onFullScreenChanged?(view.isFullScreenCall)
     bindVideos()
+  }
+
+  private func displayPresentation(announceWeak: Bool) {
+    guard let overlay else { return }
+    // Keep the real session available for background and phone-call handling.
+    // Until admission, neither the call panel nor its edge gesture may appear.
+    let id = presentation["sessionId"] as? String
+    let pending = presentation["admissionPending"] as? Bool == true
+    let ending = presentation["phase"] as? String == "ending"
+    let loading = pending && !ending && presentation["admissionLoading"] as? Bool == true
+    onAdmissionLoading?(loading ? id : nil)
+    let retry = presentation["errorCode"] as? String == "cleanupFailed"
+    let hide = !retry && (pending || (ending && overlay.sessionId != id))
+    overlay.display(hide ? [:] : presentation, receivedAt: presentationReceivedAt, announceWeak: announceWeak)
   }
 
   /// Identify the outgoing container so an old transition cannot detach its successor.
@@ -263,6 +288,8 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
 
   private func removeOverlay() {
     guard let view = overlay else { return }
+    onAdmissionLoading?(nil)
+    onAdmissionLoading = nil
     view.removeFromSuperview()
     overlay = nil
     if view.isFullScreenCall { view.onFullScreenChanged?(false) }
@@ -403,11 +430,11 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     case "updatePresentation":
       let id = args["sessionId"] as? String
       if let active = gate.ticket, id != active.sessionId { result(nil); return }
-      let changedSession = id != presentation["sessionId"] as? String
+      let previousTarget = overlay?.sessionId
       presentation = args
       presentationReceivedAt = ProcessInfo.processInfo.systemUptime
-      overlay?.display(args, receivedAt: presentationReceivedAt)
-      if changedSession { bindVideos() }
+      displayPresentation(announceWeak: true)
+      if previousTarget != overlay?.sessionId { bindVideos() }
       enforceHostBackground()
       result(nil)
     case "leave":

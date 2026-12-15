@@ -19,6 +19,53 @@ void main() {
     await transport.stream.close();
   });
 
+  test('deferred native waiting preserves the session without painting a call',
+      () async {
+    controller = VideoServiceController(
+        transport: transport, lifecycleSource: CallLifecycleSource.nativeHost);
+    Map<String, Object?> view() =>
+        transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+    final id = await controller.beginWaiting(deferNativeWindow: true);
+    expect(view()['sessionId'], id);
+    expect(view()['admissionPending'], isTrue);
+    expect(view()['admissionLoading'], isFalse);
+    controller.minimize();
+    expect(controller.state.windowMode, CallWindowMode.full);
+    controller.presentWaiting(sessionId: id, loadingOnly: true);
+    expect(view()['admissionLoading'], isTrue);
+    controller.updateQueue(sessionId: id, peopleAhead: 1);
+    expect(view()['admissionPending'], isTrue);
+    controller.presentWaiting(sessionId: id);
+    expect(view()['admissionPending'], isNot(true));
+    controller.presentWaiting(sessionId: id, loadingOnly: true);
+    expect(view()['admissionLoading'], isNot(true));
+    controller.minimize();
+    expect(view()['mode'], 'mini');
+    await controller.hangup();
+    final next = await controller.beginWaiting();
+    expect(view()['admissionPending'], isNot(true));
+    expect(() => controller.presentWaiting(sessionId: id),
+        throwsA(isA<CallException>()));
+    expect(view()['sessionId'], next);
+  });
+
+  test('a deferred session remains interruptible and ends without a full frame',
+      () async {
+    controller = VideoServiceController(
+        transport: transport, lifecycleSource: CallLifecycleSource.nativeHost);
+    final id = await controller.beginWaiting(deferNativeWindow: true);
+    controller.presentWaiting(sessionId: id, loadingOnly: true);
+    final ended = controller.ended.first;
+    transport.emit('hostBackground', id);
+    expect((await ended).reason, CallEndReason.background);
+    final frames = transport.calls
+        .where((c) => c.$1 == 'updatePresentation' && c.$2['sessionId'] == id)
+        .map((c) => c.$2);
+    expect(frames.every((s) => s['admissionPending'] == true), isTrue);
+    expect(frames.last['phase'], 'ending');
+    expect(frames.last['admissionLoading'], isFalse);
+  });
+
   // Stock Flutter does not include the HarmonyOS target.
   for (final platform in TargetPlatform.values.where((p) => p.name == 'ohos')) {
     testWidgets('HarmonyOS coalesces short controls and protects slow ones',

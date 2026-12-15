@@ -19,6 +19,8 @@ export class HostSnapshot {
   sessionId: string = '';
   mode: string = 'mini';
   phase: string = '';
+  admissionPending: boolean = false;
+  admissionLoading: boolean = false;
   probe: boolean = false;
   primaryVideo: string = 'remote';
   localAvatarPath: string = '';
@@ -106,6 +108,8 @@ export class HostSnapshot {
     this.sessionId = call.argument('sessionId') as string ?? '';
     this.mode = call.argument('mode') === 'full' ? 'full' : 'mini';
     this.phase = call.argument('phase') as string ?? '';
+    this.admissionPending = call.argument('admissionPending') === true;
+    this.admissionLoading = call.argument('admissionLoading') === true;
     this.probe = call.argument('probe') === true;
     this.primaryVideo = call.argument('primaryVideo') === 'local' ? 'local' : 'remote';
     const path = call.argument('localAvatarPath') as string | null;
@@ -198,7 +202,9 @@ export class CustomerRtcHost {
       this.weakNoticeUntil = newWeakSide && snapshot.weakNotice && this.observer && !this.appBackground ? monotonicMs() + 3000 : 0;
     }
     this.snapshot = snapshot;
-    this.setFullscreen(!!snapshot.sessionId && snapshot.mode === 'full');
+    // Pending admission owns a session for background/phone events, but the
+    // page underneath still owns the system bars and back navigation.
+    this.setFullscreen(!!snapshot.sessionId && !snapshot.admissionPending && snapshot.mode === 'full');
     this.observer?.(snapshot);
     if (this.appBackground && snapshot.sessionId && this.phoneBackgroundId !== snapshot.sessionId &&
         this.checkingBackgroundId !== snapshot.sessionId) {
@@ -246,7 +252,8 @@ export class CustomerRtcHost {
     }
   }
   back(): boolean {
-    if (!this.observer || !this.snapshot.sessionId || this.snapshot.mode !== 'full') { return false; }
+    if (!this.observer || !this.snapshot.sessionId || this.snapshot.admissionPending ||
+      this.snapshot.mode !== 'full') { return false; }
     this.action(this.sequence, this.snapshot.sessionId, 'minimize');
     return true;
   }

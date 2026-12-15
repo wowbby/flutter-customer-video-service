@@ -305,7 +305,24 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   await invoke(mixed, 'updatePresentation', {sessionId: 'waiting', mode: 'mini', probe: true});
   host.background(); assert.equal(events.at(-1).type, 'hostBackground'); assert.equal(events.at(-1).sessionId, 'waiting');
   host.foreground();
+  const admissionModes = [];
+  const stopAdmission = host.observeFullscreen(full => admissionModes.push(full));
+  const admissionTicket = host.attach(() => {});
+  for (const admissionLoading of [false, true]) {
+    await invoke(mixed, 'updatePresentation', {sessionId: 'live', mode: 'full', phase: 'waiting',
+      admissionPending: true, admissionLoading});
+    assert.equal(host.snapshot.sessionId, 'live');
+    assert.equal(host.snapshot.admissionPending, true);
+    assert.equal(host.snapshot.admissionLoading, admissionLoading);
+    assert.equal(admissionModes.at(-1), false, 'the H5 page keeps its own system bar style');
+    assert.equal(host.back(), false, 'no pending call can be minimized');
+  }
   await invoke(mixed, 'updatePresentation', {sessionId: 'live', mode: 'full'});
+  assert.equal(host.snapshot.admissionPending, false);
+  assert.equal(host.snapshot.admissionLoading, false);
+  assert.equal(admissionModes.at(-1), true);
+  host.detach(admissionTicket);
+  stopAdmission();
   await invoke(mixed, 'join', {sessionId: 'live', appId: '0'.repeat(32), channel: 'test', token: 'test',
     uid: 12, expectedPeerUid: 21, cameraFacing: 'rear', videoQuality: 'sd'});
   assert.equal(direction, native.Constants.CameraDirection.REAR);

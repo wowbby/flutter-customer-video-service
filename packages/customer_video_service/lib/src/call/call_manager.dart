@@ -254,6 +254,7 @@ class CallManager extends SessionNotifier {
   Future<CallStartResult> start(
       {required bool probe,
       bool waitForAdmission = false,
+      bool deferNativeWindow = false,
       CallRequest request = const CallRequest(),
       CallCredentials? settings,
       CredentialsProvider? credentialsProvider}) async {
@@ -275,6 +276,9 @@ class CallManager extends SessionNotifier {
         request.mediaOptions?.withDefaults(mediaOptions) ?? mediaOptions,
         waitForAdmission);
     if (!probe) session.queue = const CallQueueState.unknown();
+    if (nativeHost && waitForAdmission && deferNativeWindow) {
+      session.presentation = _WaitingPresentation.hidden;
+    }
     _session = session;
     _resetMedia();
     _record(CallStage.requested);
@@ -337,6 +341,16 @@ class CallManager extends SessionNotifier {
     }
   }
 
+  void presentWaiting(String id, bool loadingOnly) {
+    _requireSession(id);
+    final session = _session!;
+    if (!session.pending || _phase != CallPhase.waiting) return;
+    session.presentation = loadingOnly
+        ? _WaitingPresentation.loading
+        : _WaitingPresentation.visible;
+    _syncPresentation();
+  }
+
   Future<CallStartResult> admit(String id, CallCredentials credentials,
       {CameraFacing? initialCameraFacing}) async {
     _requireSession(id);
@@ -362,6 +376,7 @@ class CallManager extends SessionNotifier {
     try {
       if (transport is SystemCallMonitor) await checkSystemCallAvailable();
       if (!_isCurrent(session)) return _startResult(session, cancelled: true);
+      session.presentation = _WaitingPresentation.visible;
       _phase = CallPhase.joining;
       connectionState = RtcConnectionState.connecting;
       if (businessState != CallBusinessState.accepted) {
@@ -708,7 +723,7 @@ class CallManager extends SessionNotifier {
   }
 
   void minimize() {
-    if (hasWindow) {
+    if (hasWindow && !_session!.pending) {
       _mini = true;
       _notify();
     }
@@ -1093,8 +1108,14 @@ class CallManager extends SessionNotifier {
   }
 
   void _syncPresentation() {
+    final session = _session;
     final snapshot = <String, Object?>{
       'sessionId': sessionId,
+      if (session != null && session.pending) ...{
+        'admissionPending': true,
+        'admissionLoading': _phase != CallPhase.ending &&
+            session.presentation == _WaitingPresentation.loading,
+      },
       'mode': _mini ? 'mini' : 'full',
       'phase': _phase.name,
       'probe': _probe,
@@ -1170,12 +1191,17 @@ class CallManager extends SessionNotifier {
   }
 }
 
+enum _WaitingPresentation { hidden, loading, visible }
+
 class _CallSession {
   _CallSession(this.context, this.mediaOptions, this.waitForAdmission)
       : localAvatarPath = context.request.localAvatarPath;
   String? localAvatarPath;
   final CallMediaOptions mediaOptions;
   final bool waitForAdmission;
+  // Keep the session visible to lifecycle observers before showing any UI.
+  _WaitingPresentation presentation = _WaitingPresentation.visible;
+  bool get pending => presentation != _WaitingPresentation.visible;
   bool canAdmit = false;
   Future<CallStartResult>? admission;
   final CallContext context;

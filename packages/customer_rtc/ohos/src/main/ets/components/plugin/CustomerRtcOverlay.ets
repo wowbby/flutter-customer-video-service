@@ -551,7 +551,7 @@ export struct CustomerRtcOverlay {
   }
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      if (this.state.sessionId) {
+      if (this.state.sessionId && !this.state.admissionPending) {
         ForEach([this.state.sessionId], (session: string) => {
           Stack({ alignContent: Alignment.Center }) {
             if (!this.state.probe) { this.videoLayers(session) }

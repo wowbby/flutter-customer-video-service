@@ -186,14 +186,24 @@ class VideoServiceController extends SessionNotifier
     }
   }
 
-  /// Creates the cancellable business window without starting RTC or a credential timer.
+  /// Reserves a cancellable session without starting RTC or a credential timer.
+  /// Mixed hosts can defer the native window until their admission is confirmed.
   Future<String> beginWaiting(
-      {CallRequest request = const CallRequest()}) async {
-    final result = await _start(false, request, waitForAdmission: true);
+      {CallRequest request = const CallRequest(),
+      bool deferNativeWindow = false}) async {
+    final result = await _start(false, request,
+        waitForAdmission: true, deferNativeWindow: deferNativeWindow);
     if (result.status == CallStartStatus.cancelled) {
       throw const CallException(CallErrorCode.cancelled);
     }
     return result.sessionId;
+  }
+
+  /// Reveal a deferred native waiting window. [loadingOnly] keeps the current
+  /// page visible and shows its spinner until the host confirms admission.
+  void presentWaiting({required String sessionId, bool loadingOnly = false}) {
+    _checkOpen();
+    _manager.presentWaiting(sessionId, loadingOnly);
   }
 
   /// Admit only the currently waiting call. Repeated admission shares its result.
@@ -216,7 +226,7 @@ class VideoServiceController extends SessionNotifier
   }
 
   Future<CallStartResult> _start(bool probe, CallRequest request,
-      {bool waitForAdmission = false}) async {
+      {bool waitForAdmission = false, bool deferNativeWindow = false}) async {
     _checkOpen();
     if (probe && !allowProbe) {
       throw const CallException(CallErrorCode.unsupported);
@@ -226,6 +236,7 @@ class VideoServiceController extends SessionNotifier
       return await _manager.start(
           probe: probe,
           waitForAdmission: waitForAdmission,
+          deferNativeWindow: deferNativeWindow,
           request: request,
           credentialsProvider: _credentialsProvider);
     } catch (error) {
