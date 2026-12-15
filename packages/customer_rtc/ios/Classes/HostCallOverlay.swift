@@ -441,7 +441,7 @@ final class HostCallOverlay: UIView {
 
     let route = snapshot["audioRoute"] as? String
     let usingSpeaker = snapshot["speaker"] as? Bool == true
-    let speakerLabel = ["bluetooth": "蓝牙设备", "wired": "有线耳机", "earpiece": "听筒已开"][route ?? ""] ??
+    let speakerLabel = ["bluetooth": "蓝牙设备", "wired": "有线耳机"][route ?? ""] ??
       (usingSpeaker ? "扬声器已开" : "扬声器已关")
     mic.configure(muted ? "麦克风已关" : "麦克风已开", active: !muted)
     speaker.configure(speakerLabel, active: usingSpeaker)

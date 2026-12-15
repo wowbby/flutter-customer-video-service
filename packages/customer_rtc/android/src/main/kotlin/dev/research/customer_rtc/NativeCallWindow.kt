@@ -818,7 +818,6 @@ internal class NativeCallWindow(
         val audioLabel = when (state["audioRoute"]) {
             "bluetooth" -> "蓝牙设备"
             "wired" -> "有线耳机"
-            "earpiece" -> "听筒已开"
             else -> if (speakerActive) "扬声器已开" else "扬声器已关"
         }
         speaker.bind(audioLabel, canControl, speakerActive)

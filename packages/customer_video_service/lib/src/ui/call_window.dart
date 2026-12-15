@@ -844,8 +844,6 @@ class _CallPanelState extends State<_CallPanel> {
           label: switch (media.audioRoute) {
             AudioRoute.wired => '有线耳机',
             AudioRoute.bluetooth => '蓝牙设备',
-            AudioRoute.earpiece => '听筒已开',
-            AudioRoute.speaker => '扬声器已开',
             _ => controller.speakerActive ? '扬声器已开' : '扬声器已关',
           },
           icon: _CallGlyph.speaker,

@@ -206,7 +206,6 @@ export struct CustomerRtcOverlay {
   private speakerLabel(): string {
     if (this.state.audioRoute === 'bluetooth') { return '蓝牙设备'; }
     if (this.state.audioRoute === 'wired') { return '有线耳机'; }
-    if (this.state.audioRoute === 'earpiece') { return '听筒已开'; }
     return this.state.speaker ? '扬声器已开' : '扬声器已关';
   }
   private hasNotice(): boolean {

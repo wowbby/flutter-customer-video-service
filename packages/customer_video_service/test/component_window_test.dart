@@ -521,6 +521,7 @@ void main() {
           .ancestor(of: find.text('翻转摄像头'), matching: find.byType(InkWell))
           .first);
       expect(flipControl().onTap, isNull);
+      expect(find.text('摄像头已关'), findsOneWidget);
       final userAvatar = find.bySemanticsLabel('用户头像');
       final cameraBackdrop = find.byWidgetPredicate((widget) =>
           widget is DecoratedBox &&
@@ -612,6 +613,16 @@ void main() {
       await tester.pump();
       expect(manager.state.media.muted, isTrue);
       expect(find.text('麦克风已关'), findsOneWidget);
+      for (final route in {
+        'earpiece': '扬声器已关',
+        'bluetooth': '蓝牙设备',
+        'wired': '有线耳机',
+        'speaker': '扬声器已开',
+      }.entries) {
+        transport.emit('audioRoute', session, {'route': route.key});
+        await tester.pump();
+        expect(find.text(route.value), findsOneWidget);
+      }
       await tester.tap(find.text('标清'));
       await tester.pump();
       final menuRow = find

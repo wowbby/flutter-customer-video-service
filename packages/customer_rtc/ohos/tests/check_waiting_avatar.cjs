@@ -50,11 +50,18 @@ test('only the local camera and media readiness control camera flipping', () => 
 });
 
 test('call route and reconnection labels match the other hosts', () => {
-  const state = {audioRoute: 'bluetooth', phase: 'reconnecting'};
+  const state = {audioRoute: 'bluetooth', phase: 'reconnecting', speaker: false, muted: true, cameraEnabled: false};
   const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {state: {value: state}});
   assert.equal(view.controlLabel('toggleSpeaker'), '蓝牙设备');
+  state.audioRoute = 'wired';
+  assert.equal(view.controlLabel('toggleSpeaker'), '有线耳机');
   state.audioRoute = 'earpiece';
-  assert.equal(view.controlLabel('toggleSpeaker'), '听筒已开');
+  assert.equal(view.controlLabel('toggleMuted'), '麦克风已关');
+  assert.equal(view.controlLabel('toggleSpeaker'), '扬声器已关');
+  assert.equal(view.controlLabel('toggleCamera'), '摄像头已关');
+  state.audioRoute = 'speaker';
+  state.speaker = true;
+  assert.equal(view.controlLabel('toggleSpeaker'), '扬声器已开');
   assert.equal(view.label(), '网络重连中');
 });
 
