@@ -2,6 +2,17 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import '../models.dart';
 
+// The native and Flutter windows use the same labels, never raw SDK errors.
+String? controlErrorLabel(CallOperation? operation) => switch (operation) {
+      CallOperation.switchCamera => '摄像头切换失败',
+      CallOperation.setCameraEnabled => '摄像头设置失败',
+      CallOperation.setMuted => '麦克风设置失败',
+      CallOperation.setSpeaker => '声音输出切换失败',
+      CallOperation.setVideoQuality => '清晰度切换失败',
+      CallOperation.rebindVideo => '视频画面加载失败',
+      _ => null,
+    };
+
 /// Only structured numeric SDK information crosses the native error boundary.
 CallException callFailure(Object error, {required CallOperation operation}) {
   if (error is CallException) return error;

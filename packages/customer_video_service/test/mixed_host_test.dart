@@ -58,6 +58,7 @@ void main() {
       expect(view()['muted'], true);
       expect(view()['canControl'], true);
       expect(view()['errorCode'], isNotNull);
+      expect(view()['controlErrorLabel'], '麦克风设置失败');
       await controller.hangup();
     }, variant: TargetPlatformVariant.only(platform));
   }

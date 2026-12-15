@@ -373,7 +373,10 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   assert.deepEqual([0, 3599999, 3600000, 3661000].map(hostTypes.formatCallDuration),
     ['00:00','59:59','01:00:00','01:01:01']);
   const update = (change) => invoke(mixed, 'updatePresentation', {sessionId: 'live', mode: 'full', ...change});
+  await update({errorCode: 'sdkError', controlErrorLabel: '摄像头切换失败'});
+  assert.equal(rendered.controlErrorLabel, '摄像头切换失败');
   await update({localAvatarPath: '/data/storage/el2/base/files/portrait.png'});
+  assert.equal(rendered.controlErrorLabel, '');
   assert.equal(rendered.localAvatarPath, '/data/storage/el2/base/files/portrait.png');
   await update({localAvatarPath: 'https://example.invalid/avatar'});
   assert.equal(rendered.localAvatarPath, '');

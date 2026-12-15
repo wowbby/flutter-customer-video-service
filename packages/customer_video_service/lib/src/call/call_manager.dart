@@ -196,7 +196,7 @@ class CallManager extends SessionNotifier {
   String? get queueLabel => queue?.label;
   String? get waitingLabel =>
       queue?.status == CallQueueStatus.none && _session!.agentAssigned
-          ? '已分配坐席，等待接听中…'
+          ? '等待坐席接听，请稍等…'
           : queueLabel;
 
   void toggleOrientation() {
@@ -1120,6 +1120,7 @@ class CallManager extends SessionNotifier {
       'quality': quality?.name,
       'bindingFailed': bindingFailures.isNotEmpty,
       'errorCode': failure?.code.name,
+      'controlErrorLabel': controlErrorLabel(failure?.operation),
     };
     if (mapEquals(_lastPresentation, snapshot)) return;
     _lastPresentation = snapshot;

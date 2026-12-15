@@ -234,10 +234,10 @@ void main() {
   });
 
   test(
-      'only an explicitly assigned agent changes the zero-position waiting label',
+      'an assigned agent reuses the standard wait message without changing queue data',
       () async {
     configure();
-    const assigned = '已分配坐席，等待接听中…';
+    const assigned = '等待坐席接听，请稍等…';
     const queued = '排队中，前面还有1人，预计等待约5分钟，请耐心等待…';
     final id = await controller.beginWaiting();
     controller.updateQueue(sessionId: id, agentAssigned: true);

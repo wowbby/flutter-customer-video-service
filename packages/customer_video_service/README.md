@@ -88,7 +88,7 @@ MaterialApp(
 - 默认凭据等待 30 秒；原生命令等待 45 秒；命令成功后的实际入房等待默认 45 秒，可通过 `credentialsTimeout/joinTimeout` 配置对应阶段。
 - `hangup()`、`minimize()`、`restore()`、`setMuted()`、`setCameraEnabled()`、`setSpeaker()`、`switchCamera()` 提供宿主控制。异步失败为 `CallException`，提供安全 code、operation、vendorCode、recovery，不携带原始平台错误文本。`sdk_<number>` 和 `agora_<number>` 统一为 sdkError。
 - 本批保留 SDK 异步 error 的保守挂断策略；尚未按三端 SDK 错误表区分可恢复和致命事件。单次控制命令失败可报告给宿主，不等同于 SDK 异步 error 事件。
-- Token 事件自动调用 tokenProvider；同一会话并发续期合并，迟到结果不会续到下一通话。失败后暂停自动重试。有 tokenProvider 的 Flutter 和独立原生通话页会显示「重试通话授权」，自定义控件可根据 `canRefreshToken` 调用 `refreshToken()`。无 tokenProvider 时由宿主观察 needsToken。
+- Token 事件自动调用 tokenProvider，续期过程中不显示提示。同一会话并发续期合并，迟到结果不会续到下一通话。续期失败后暂停自动重试，Flutter 和独立原生全屏通话页显示「通话连接异常」和「重试」按钮。自定义控件可根据 `canRefreshToken` 调用 `refreshToken()`。无 tokenProvider 时由宿主观察 needsToken。
 - 默认 Flutter 生命周期模式在 paused/detached 时挂断，inactive 继续保持；混合模式使用原生宿主通知。系统中断和媒体连续性仍需真机验收。
 - 退出登录或销毁 FlutterEngine **先 `await controller.shutdown()`**，成功后释放宿主订阅并调用 `controller.dispose()`。shutdown 后 controller 不再接受新通话，重新接入需新建实例。清理失败保留 ending 状态且抛错，可重试 shutdown；不得在失败时销毁唯一控制器。SDK 销毁失败可能需要重启 App。
 - Widget.dispose 不能等待异步清理，controller.dispose 只提供尽力释放；不替代上述显式 shutdown 流程。

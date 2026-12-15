@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +7,72 @@ import 'package:customer_video_service/customer_video_service.dart';
 import 'call_manager_test.dart' show FakeTransport, settings;
 
 void main() {
+  testWidgets('call notices show recovery actions only when available',
+      (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final transport = FakeTransport();
+    final initial = Completer<String>();
+    var attempts = 0;
+    final controller = VideoServiceController(
+        transport: transport,
+        credentialsProvider: (_) async => settings,
+        tokenProvider: (_, __) async =>
+            ++attempts == 1 ? await initial.future : 'renewed');
+    try {
+      final id = (await controller.startCall()).sessionId;
+      await tester.pumpWidget(MaterialApp(
+          home: VideoServiceHost(
+              controller: controller, child: const Scaffold())));
+      transport.emit('tokenRequired', id);
+      await tester.pump();
+      expect(attempts, 1);
+      expect(find.textContaining('授权'), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      initial.completeError(StateError('offline'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('通话连接异常'), findsOneWidget);
+      await tester.tap(find.text('重试'));
+      await tester.pump();
+      expect(attempts, 2);
+      expect(find.text('重试'), findsNothing);
+      expect(find.text('通话连接异常'), findsNothing);
+      transport.emit('videoBindingError', id, {'role': 'remote'});
+      await tester.pump();
+      expect(find.text('视频画面加载失败'), findsOneWidget);
+      expect(find.text('恢复画面'), findsOneWidget);
+      transport.emit('videoBound', id, {'role': 'remote'});
+      await tester.pump();
+      transport.handler = (method, _) async {
+        if (method == 'switchCamera') throw PlatformException(code: 'sdk_-7');
+        return null;
+      };
+      await expectLater(controller.switchCamera(), throwsA(isA<CallException>()));
+      await tester.pump();
+      expect(find.text('摄像头切换失败'), findsOneWidget);
+      expect(find.textContaining('sdkError'), findsNothing);
+      expect(find.text('重试'), findsNothing);
+      transport.handler = (method, _) async {
+        if (method == 'leave') throw PlatformException(code: 'cleanup_failed');
+        return null;
+      };
+      await expectLater(controller.hangup(), throwsA(isA<CallException>()));
+      await tester.pump();
+      expect(find.text('通话尚未结束，请重试'), findsOneWidget);
+      transport.handler = null;
+      await tester.tap(find.text('再次挂断'));
+      await tester.pumpAndSettle();
+      expect(controller.state.hasWindow, isFalse);
+    } finally {
+      transport.handler = null;
+      await controller.hangup();
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+      await transport.stream.close();
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
   testWidgets('full call isolates business focus and semantics until minimized',
       (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
@@ -360,8 +427,7 @@ void main() {
       manager.updateQueue(
           sessionId: session, peopleAhead: 0, agentAssigned: true);
       await tester.pump();
-      expect(find.text('已分配坐席，等待接听中…'), findsOneWidget);
-      expect(waitLabel, findsNothing);
+      expect(waitLabel, findsOneWidget);
       manager.updateQueue(sessionId: session, peopleAhead: 0);
       await tester.pump();
       expect(waitLabel, findsOneWidget);

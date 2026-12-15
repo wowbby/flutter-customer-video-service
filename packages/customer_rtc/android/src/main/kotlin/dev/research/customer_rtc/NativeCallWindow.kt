@@ -408,14 +408,13 @@ internal class NativeCallWindow(
     }
 
     private fun blockingDiagnosticLabel(): String? = when {
-        state["restartRequired"] == true -> "释放失败，请重启 App"
-        state["errorCode"] == "cleanupFailed" -> "通话资源释放未确认"
+        state["restartRequired"] == true -> "请退出并重新打开 App"
+        state["errorCode"] == "cleanupFailed" -> "通话尚未结束，请重试"
         state["phase"] == "ending" -> "正在结束通话"
-        state["errorCode"] == "tokenRefreshFailed" -> "通话授权更新失败"
-        state["needsToken"] == true -> "通话授权需要更新"
-        state["bindingFailed"] == true -> "视频画面绑定失败"
+        state["canRefreshToken"] == true || state["errorCode"] == "tokenRefreshFailed" -> "通话连接异常"
+        state["bindingFailed"] == true -> "视频画面加载失败"
         state["phase"] == "reconnecting" -> "正在重连"
-        state["errorCode"] != null -> "通话操作异常"
+        state["errorCode"] != null -> state["controlErrorLabel"] as? String ?: "操作未成功"
         else -> null
     }
 
@@ -424,7 +423,7 @@ internal class NativeCallWindow(
         val probe = state["probe"] == true
         // Once a peer call is under way, transient notices belong to the restored full window.
         if (timed && !probe) return MiniStyle.CALL
-        if (blockingDiagnosticLabel() != null) return null
+        if (state["needsToken"] == true || blockingDiagnosticLabel() != null) return null
         if (probe) return MiniStyle.PROBE
         if (state["awaitingAnswer"] == true) return MiniStyle.WAITING
         if ("answeredMiniCard" in state || "previewMiniCard" in state || "showsCallSurface" !in state) return null
@@ -607,7 +606,7 @@ internal class NativeCallWindow(
         val ending = state["phase"] == "ending"
         val issue = blockingDiagnosticLabel() ?: if (probe) "窗口测试 · 无媒体" else null
         val endLabel = when {
-            failed && !restart -> "重试结束"
+            failed && !restart -> "再次挂断"
             probe -> "结束测试"
             showCall -> "挂断"
             else -> "取消"
@@ -749,7 +748,7 @@ internal class NativeCallWindow(
         diagnostic.place((controlsW - infoWidth) / 2, dp(58), infoWidth, dp(34))
         val retryToken = state["canRefreshToken"] == true
         recovery.show(!mini && !restart && !ending && (retryToken || (fullCall && state["bindingFailed"] == true)))
-        recovery.text = if (retryToken) "重试通话授权" else "恢复画面"
+        recovery.text = if (retryToken) "重试" else "恢复画面"
         recovery.isEnabled = retryToken || controlsReady
         val recoveryWidth = min(dp(112), controlsW)
         val recoveryHeight = min(dp(44), controlsH)

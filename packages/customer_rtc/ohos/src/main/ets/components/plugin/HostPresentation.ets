@@ -27,6 +27,7 @@ export class HostSnapshot {
   remoteWeak: boolean = false;
   restartRequired: boolean = false;
   errorCode: string = '';
+  controlErrorLabel: string = '';
   needsToken: boolean = false;
   canRefreshToken: boolean = false;
   canControl: boolean = false;
@@ -134,6 +135,7 @@ export class HostSnapshot {
     this.needsToken = call.argument('needsToken') === true;
     this.canRefreshToken = call.argument('canRefreshToken') === true;
     this.errorCode = call.argument('errorCode') as string ?? '';
+    this.controlErrorLabel = call.argument('controlErrorLabel') as string ?? '';
   }
 }
 

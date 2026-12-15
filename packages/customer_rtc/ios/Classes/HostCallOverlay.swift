@@ -450,7 +450,7 @@ final class HostCallOverlay: UIView {
     }
     orientation.isHidden = !regularControls
     orientation.isEnabled = snapshot["canToggleOrientation"] as? Bool == true
-    let endLabel = restart ? "请重新启动 App" : (retryEnd ? "重试结束" : (probe ? "结束测试" : (surface ? "挂断" : "取消")))
+    let endLabel = retryEnd && !restart ? "再次挂断" : (probe ? "结束测试" : (surface ? "挂断" : "取消"))
     end.configure(endLabel, active: false, destructive: true)
     end.isHidden = compactCard
     end.isEnabled = !restart && (phase != "ending" || retryEnd)
@@ -458,18 +458,17 @@ final class HostCallOverlay: UIView {
     let tokenFailure = snapshot["errorCode"] as? String == "tokenRefreshFailed"
     recoveryAction = retryToken ? "refreshToken" : "rebindVideo"
     recoveryButton.accessibilityIdentifier = "customer_rtc." + recoveryAction
-    recoveryButton.setTitle(retryToken ? "重试通话授权" : "恢复画面", for: .normal)
+    recoveryButton.setTitle(retryToken ? "重试" : "恢复画面", for: .normal)
     recoveryButton.isHidden = mini || phase == "ending" || !(retryToken || needsRebind)
     recoveryButton.isEnabled = retryToken || canControl
 
     let notice: String?
-    if restart { notice = "释放失败，请重启 App" }
+    if restart { notice = "请退出并重新打开 App" }
     else if retryEnd { notice = "通话尚未结束，请重试" }
     else if phase == "ending" { notice = "正在结束通话" }
-    else if tokenFailure { notice = "通话授权更新失败" }
-    else if needsRebind { notice = "视频画面绑定失败" }
-    else if snapshot["errorCode"] as? String != nil { notice = "通话操作异常" }
-    else if snapshot["needsToken"] as? Bool == true { notice = "通话授权需要更新" }
+    else if retryToken || tokenFailure { notice = "通话连接异常" }
+    else if needsRebind { notice = "视频画面加载失败" }
+    else if snapshot["errorCode"] as? String != nil { notice = snapshot["controlErrorLabel"] as? String ?? "操作未成功" }
     else if probe { notice = "窗口交互测试 · 无音视频" }
     else if phase == "reconnecting" { notice = "网络重连中" }
     else { notice = nil }

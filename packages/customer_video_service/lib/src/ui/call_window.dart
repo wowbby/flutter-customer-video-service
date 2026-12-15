@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show SystemChrome, SystemUiOverlayStyle;
 import '../controller.dart';
 import '../models.dart';
+import '../call/call_failure.dart' show controlErrorLabel;
 import 'window_options.dart';
 import '../call/window_geometry.dart';
 
@@ -20,7 +21,7 @@ String callPhaseLabel(CallPhase phase) => switch (phase) {
       CallPhase.connecting => '对端已加入 · 等待视频',
       CallPhase.connected => '已收到远端视频',
       CallPhase.reconnecting => '网络重连中',
-      CallPhase.ending => '正在结束 / 释放资源',
+      CallPhase.ending => '正在结束通话',
     };
 
 class VideoServiceHost extends StatefulWidget {
@@ -410,15 +411,14 @@ class _CallPanelState extends State<_CallPanel> {
     final safe = widget.safe;
     final phase =
         options.phaseLabelBuilder?.call(state) ?? callPhaseLabel(state.phase);
-    final endLabel = state.error?.recovery == CallRecovery.restartRequired
-        ? '请重新启动 App'
-        : state.error?.code == CallErrorCode.cleanupFailed
-            ? '重试结束'
-            : state.probe
-                ? '结束测试'
-                : waiting
-                    ? '取消'
-                    : '挂断';
+    final endLabel = state.error?.code == CallErrorCode.cleanupFailed &&
+            state.error?.recovery != CallRecovery.restartRequired
+        ? '再次挂断'
+        : state.probe
+            ? '结束测试'
+            : waiting
+                ? '取消'
+                : '挂断';
     final canEnd = state.error?.recovery != CallRecovery.restartRequired &&
         (state.phase != CallPhase.ending ||
             state.error?.code == CallErrorCode.cleanupFailed);
@@ -512,7 +512,7 @@ class _CallPanelState extends State<_CallPanel> {
           : _CallNotice(
               message: message,
               retryLabel: retryToken
-                  ? '重试通话授权'
+                  ? '重试'
                   : canRebind
                       ? '恢复画面'
                       : null,
@@ -875,17 +875,19 @@ class _CallPanelState extends State<_CallPanel> {
 
   String? _notice(CallState state) {
     if (state.error?.recovery == CallRecovery.restartRequired) {
-      return '通话资源释放失败，请重新启动 App';
+      return '请退出并重新打开 App';
     }
     if (state.error?.code == CallErrorCode.cleanupFailed) {
-      return '通话资源尚未释放，请重试结束';
+      return '通话尚未结束，请重试';
     }
     if (widget.controller.canRefreshToken ||
         state.error?.code == CallErrorCode.tokenRefreshFailed) {
-      return '通话授权更新失败';
+      return '通话连接异常';
     }
-    if (state.media.bindingFailures.isNotEmpty) return '画面暂时不可用，可重试恢复';
-    if (state.error != null) return '操作失败（${state.error!.code.name}）';
+    if (state.media.bindingFailures.isNotEmpty) return '视频画面加载失败';
+    if (state.error != null) {
+      return controlErrorLabel(state.error!.operation) ?? '操作未成功';
+    }
     final remoteTrack = state.media.trackStates[MediaTrack.remoteVideo];
     if (remoteTrack?.activity == TrackActivity.stopped) return '对方视频已暂停';
     if (remoteTrack?.activity == TrackActivity.failed) return '对方视频暂不可用';
@@ -896,9 +898,6 @@ class _CallPanelState extends State<_CallPanel> {
     if (state.media.trackStates[MediaTrack.localAudio]?.activity ==
         TrackActivity.failed) {
       return '麦克风采集失败';
-    }
-    if (state.needsToken) {
-      return widget.controller.tokenProvider == null ? '通话授权需要更新' : '正在更新通话授权';
     }
     return null;
   }

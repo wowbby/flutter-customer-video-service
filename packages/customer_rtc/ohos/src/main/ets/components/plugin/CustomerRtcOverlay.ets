@@ -116,11 +116,11 @@ export struct CustomerRtcOverlay {
   }
   private mini(): boolean { return this.state.mode === 'mini'; }
   private label(): string {
-    if (this.state.restartRequired) { return '请重启 App 后再通话'; }
-    if (this.state.bindingFailed) { return '视频画面绑定失败'; }
-    if (this.state.errorCode === 'tokenRefreshFailed') { return '通话授权更新失败'; }
-    if (this.state.errorCode) { return '通话操作遇到问题'; }
-    if (this.state.needsToken) { return '通话授权需要更新'; }
+    if (this.state.restartRequired) { return '请退出并重新打开 App'; }
+    if (this.state.errorCode === 'cleanupFailed') { return '通话尚未结束，请重试'; }
+    if (this.state.canRefreshToken || this.state.errorCode === 'tokenRefreshFailed') { return '通话连接异常'; }
+    if (this.state.bindingFailed) { return '视频画面加载失败'; }
+    if (this.state.errorCode) { return this.state.controlErrorLabel || '操作未成功'; }
     if (this.state.probe) { return '窗口测试 · 无媒体'; }
     if (this.state.phase === 'ending') { return '正在结束通话'; }
     if (this.state.phase === 'connected') { return '视频通话'; }
@@ -199,8 +199,7 @@ export struct CustomerRtcOverlay {
     CustomerRtcHost.shared.action(this.ticket, this.state.sessionId, action);
   }
   private endLabel(): string {
-    if (this.state.restartRequired) { return '请重启 App'; }
-    if (this.state.errorCode === 'cleanupFailed') { return '重试结束'; }
+    if (this.state.errorCode === 'cleanupFailed' && !this.state.restartRequired) { return '再次挂断'; }
     if (this.state.probe) { return '结束测试'; }
     return this.state.showsCallSurface ? '挂断' : '取消';
   }
@@ -211,7 +210,7 @@ export struct CustomerRtcOverlay {
     return this.state.speaker ? '扬声器已开' : '扬声器已关';
   }
   private hasNotice(): boolean {
-    return this.state.restartRequired || this.state.needsToken || !!this.state.errorCode || this.state.bindingFailed ||
+    return this.state.restartRequired || this.state.canRefreshToken || !!this.state.errorCode || this.state.bindingFailed ||
       this.state.phase === 'reconnecting' || this.state.phase === 'ending';
   }
   private activeControl(action: string): boolean {
@@ -393,7 +392,7 @@ export struct CustomerRtcOverlay {
       Row() {
         Text(this.label()).fontColor(Color.White).fontSize(13)
         if (this.state.canRefreshToken) {
-          Button('重试通话授权').fontSize(13).onClick(() => this.send('refreshToken'))
+          Button('重试').fontSize(13).onClick(() => this.send('refreshToken'))
         } else if (this.state.bindingFailed && this.state.canControl) {
           Button('恢复画面').fontSize(13).onClick(() => this.send('rebindVideo'))
         }

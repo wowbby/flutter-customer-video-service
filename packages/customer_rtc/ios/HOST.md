@@ -29,7 +29,7 @@ rtc?.detachPresentation(from: nativeNavigationController.view)
 nativeNavigationController.dismiss(animated: true)
 ```
 
-所有这些 API 在主线程调用。窗口复用当前 SDK 会话和视频流，原生窗口内提供画面、弱网提示、缩放、拖动和挂断。真实通话全屏还支持静音、开关与切换摄像头、音频输出、标清/高清，并在画布失败时展示“恢复画面”。媒体就绪后由同一 Flutter 控制器执行这些操作，横屏或窄宽度可横向滚动控制栏。全屏时 VoiceOver 的导航范围限制在通话浮层内。小窗外的点击和读屏导航由业务页处理。宿主提供 tokenProvider 后，续期失败时可在原生全屏窗口点「重试通话授权」。移除原生窗口会将画布切回当前 Flutter PlatformView。Flutter 侧 `VideoServiceHost` 持续挂在根节点。
+所有这些 API 在主线程调用。窗口复用当前 SDK 会话和视频流，原生窗口内提供画面、弱网提示、缩放、拖动和挂断。真实通话全屏还支持静音、开关与切换摄像头、音频输出、标清/高清，并在画布失败时展示“恢复画面”。媒体就绪后由同一 Flutter 控制器执行这些操作，横屏或窄宽度可横向滚动控制栏。全屏时 VoiceOver 的导航范围限制在通话浮层内。小窗外的点击和读屏导航由业务页处理。宿主提供 tokenProvider 后，续期失败时可在原生全屏窗口点「重试」。移除原生窗口会将画布切回当前 Flutter PlatformView。Flutter 侧 `VideoServiceHost` 持续挂在根节点。
 
 宿主判定整个 App 已进入后台时调用 `rtc?.hostDidEnterBackground()`，回到前台时调用 `rtc?.hostDidEnterForeground()`。单 Scene Demo 在对应 SceneDelegate 中调用。多 Scene 宿主先聚合可见 Scene。
 
