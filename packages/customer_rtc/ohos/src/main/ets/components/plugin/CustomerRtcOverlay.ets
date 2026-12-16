@@ -213,15 +213,17 @@ export struct CustomerRtcOverlay {
       this.state.phase === 'reconnecting' || this.state.phase === 'ending';
   }
   private activeControl(action: string): boolean {
-    if (action === 'toggleMuted') { return !this.state.muted; }
+    if (action === 'toggleMuted') { return !this.state.muted && !this.state.microphoneCaptureFailed; }
     if (action === 'toggleSpeaker') { return this.state.speaker; }
-    return action === 'toggleCamera' && this.state.cameraEnabled;
+    return action === 'toggleCamera' && this.state.cameraEnabled && !this.state.cameraCaptureFailed;
   }
   private controlLabel(action: string): string {
     switch (action) {
-      case 'toggleMuted': return this.state.muted ? '麦克风已关' : '麦克风已开';
+      case 'toggleMuted':
+        return this.state.microphoneCaptureFailed ? '麦克风异常' : (this.state.muted ? '麦克风已关' : '麦克风已开');
       case 'toggleSpeaker': return this.speakerLabel();
-      case 'toggleCamera': return this.state.cameraEnabled ? '摄像头已开' : '摄像头已关';
+      case 'toggleCamera':
+        return this.state.cameraCaptureFailed ? '摄像头异常' : (this.state.cameraEnabled ? '摄像头已开' : '摄像头已关');
       case 'toggleOrientation': return this.panelWidth() > this.panelHeight() ? '切换竖屏' : '切换横屏';
       case 'switchCamera': return '翻转摄像头';
       default: return this.endLabel();

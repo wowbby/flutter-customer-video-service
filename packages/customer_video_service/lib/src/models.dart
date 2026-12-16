@@ -319,6 +319,7 @@ class CallSummary {
     this.duration,
     required this.reason,
     required this.releaseStatus,
+    this.connectionReason,
     this.error,
   });
 
@@ -331,6 +332,9 @@ class CallSummary {
   final Duration? duration;
   final CallEndReason reason;
   final ReleaseStatus releaseStatus;
+
+  /// Last native connection state reason, independent of any SDK error code.
+  final int? connectionReason;
   final CallException? error;
 }
 
@@ -375,6 +379,7 @@ class CallState {
       this.diagnostic,
       this.context,
       this.connectionState = RtcConnectionState.idle,
+      this.connectionReason,
       this.businessState = CallBusinessState.none,
       this.acceptedAt,
       this.systemCallRinging = false,
@@ -390,6 +395,9 @@ class CallState {
   final String? diagnostic;
   final CallContext? context;
   final RtcConnectionState connectionState;
+
+  /// Numeric reason from the most recent native connection callback, if any.
+  final int? connectionReason;
   final CallBusinessState businessState;
   final DateTime? acceptedAt;
   final bool systemCallRinging;

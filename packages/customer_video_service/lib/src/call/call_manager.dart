@@ -54,6 +54,7 @@ class CallManager extends SessionNotifier {
   }
 
   void _resetMedia() {
+    connectionReason = null;
     _nativeReady = localWeak = remoteWeak = false;
     _tokenRefreshFailed = false;
     quality = _callMedia.videoQuality;
@@ -102,12 +103,29 @@ class CallManager extends SessionNotifier {
   CallContext? get context => _session?.context;
   CallSummary? lastSummary;
   RtcConnectionState connectionState = RtcConnectionState.idle;
+  int? connectionReason;
   CallBusinessState businessState = CallBusinessState.none;
   CallException? get failure => _failure;
   String? _diagnostic;
   Future<void>? _ending;
 
   CallPhase get phase => _phase;
+  CallPhase get _peerPhase => _remoteVideo
+      ? CallPhase.connected
+      : (_remoteUid == null ? CallPhase.waiting : CallPhase.connecting);
+
+  // Peer callbacks still update the selected canvas during an outage. They
+  // cannot establish that our own connection has recovered.
+  void _updatePeerPhase() {
+    if (_phase != CallPhase.reconnecting) _phase = _peerPhase;
+  }
+
+  bool get microphoneCaptureFailed =>
+      !muted &&
+      trackStates[MediaTrack.localAudio]?.activity == TrackActivity.failed;
+  bool get cameraCaptureFailed =>
+      cameraEnabled &&
+      trackStates[MediaTrack.localVideo]?.activity == TrackActivity.failed;
   String? get sessionId => _sessionId;
   bool get systemCallRinging => _session?.systemCallRinging ?? false;
   bool get hasWindow => _sessionId != null;
@@ -624,6 +642,34 @@ class CallManager extends SessionNotifier {
     return hangup(reason: reason);
   }
 
+  // No engine exists before join. Retry with the same ID and accept either
+  // acknowledgement, without retaining media ownership for a stuck observer.
+  Future<ReleaseStatus> _stopObservation(
+      SystemCallMonitor monitor, String id) async {
+    const timeout = Duration(seconds: 2);
+    final stopped = Completer<bool>();
+    var failures = 0;
+    Future<void> attempt() async {
+      try {
+        await monitor.endSystemCallObservation(id);
+      } on MissingPluginException {
+        // Older plugins have no observation to remove.
+      } catch (_) {
+        if (++failures == 2) stopped.complete(false);
+        return;
+      }
+      if (!stopped.isCompleted) stopped.complete(true);
+    }
+
+    await attempt().timeout(timeout, onTimeout: () {});
+    if (!stopped.isCompleted) unawaited(attempt());
+    final confirmed =
+        await stopped.future.timeout(timeout, onTimeout: () => false);
+    return confirmed
+        ? ReleaseStatus.released
+        : ReleaseStatus.releasedWithWarnings;
+  }
+
   Future<void> hangup(
       {CallEndReason reason = CallEndReason.user, bool userInitiated = false}) {
     if (_ending != null) return _ending!;
@@ -657,13 +703,7 @@ class CallManager extends SessionNotifier {
         var release = ReleaseStatus.released;
         final monitor = transport;
         if (!_probe && !_nativeJoinRequested && monitor is SystemCallMonitor) {
-          try {
-            await (monitor as SystemCallMonitor)
-                .endSystemCallObservation(id)
-                .timeout(const Duration(seconds: 2));
-          } on MissingPluginException {
-            // Old native binaries have no observation to remove.
-          }
+          release = await _stopObservation(monitor as SystemCallMonitor, id);
         }
         if (!_probe && _nativeJoinRequested) {
           final result = await transport.invoke(
@@ -687,6 +727,7 @@ class CallManager extends SessionNotifier {
               duration: session.businessDuration,
               reason: endReason!,
               releaseStatus: release,
+              connectionReason: connectionReason,
               error: session.terminalError);
           lastSummary = summary;
           lastFinishedSessionId = id;
@@ -1028,14 +1069,14 @@ class CallManager extends SessionNotifier {
         connectionState = RtcConnectionState.connected;
         _joined = true;
         _joinTimer?.cancel();
-        if (_remoteUid == null) _phase = CallPhase.waiting;
+        _phase = _peerPhase;
       case 'remoteJoined':
         if (uid is int &&
             uid > 0 &&
             (_remoteUid == null || _remoteUid == uid)) {
           _remoteUid = uid;
           _session!.firstPeerAt ??= _session!.clock.elapsed;
-          if (!_remoteVideo) _phase = CallPhase.connecting;
+          _updatePeerPhase();
         }
       case 'remoteVideo':
         if (uid is int &&
@@ -1045,7 +1086,7 @@ class CallManager extends SessionNotifier {
           _remoteUid = uid;
           _remoteVideo = true;
           _session!.firstPeerAt ??= _session!.clock.elapsed;
-          _phase = CallPhase.connected;
+          _updatePeerPhase();
         }
       case 'remoteLeft':
         if (uid is int && uid == _remoteUid) {
@@ -1054,9 +1095,11 @@ class CallManager extends SessionNotifier {
           trackStates.remove(MediaTrack.remoteVideo);
           bindingFailures.remove(VideoRole.remote);
           _remoteVideo = false;
-          _phase = CallPhase.waiting;
+          _updatePeerPhase();
         }
       case 'connection':
+        final reason = event['reason'];
+        connectionReason = reason is int ? reason : null;
         switch (event['state']) {
           case 'connecting':
             connectionState = RtcConnectionState.connecting;
@@ -1067,11 +1110,7 @@ class CallManager extends SessionNotifier {
             connectionState = RtcConnectionState.connected;
             _joined = true;
             _joinTimer?.cancel();
-            _phase = _remoteVideo
-                ? CallPhase.connected
-                : (_remoteUid == null
-                    ? CallPhase.waiting
-                    : CallPhase.connecting);
+            _phase = _peerPhase;
           case 'failed':
             connectionState = RtcConnectionState.failed;
             _failure = _session!.terminalError = const CallException(
@@ -1141,6 +1180,8 @@ class CallManager extends SessionNotifier {
           controlsReady && (!_controlBusy || _busyFeedbackDelay != null),
       'muted': muted,
       'cameraEnabled': cameraEnabled,
+      'microphoneCaptureFailed': microphoneCaptureFailed,
+      'cameraCaptureFailed': cameraCaptureFailed,
       'speaker': speakerActive,
       'needsToken': needsToken,
       'canRefreshToken': canRefreshToken,

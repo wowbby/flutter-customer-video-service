@@ -10,6 +10,7 @@ class PhoneTransport extends FakeTransport implements SystemCallMonitor {
   var phone = SystemCallState.idle;
   final observed = <String>[];
   final stopped = <String>[];
+  Future<void> Function()? onStop;
   @override
   Future<SystemCallState> getSystemCallState({String? sessionId}) async {
     if (sessionId != null) observed.add(sessionId);
@@ -19,6 +20,7 @@ class PhoneTransport extends FakeTransport implements SystemCallMonitor {
   @override
   Future<void> endSystemCallObservation(String sessionId) async {
     stopped.add(sessionId);
+    await onStop?.call();
   }
 
   void change(String id, SystemCallState state) {
@@ -52,6 +54,96 @@ void main() {
   });
   final busy = throwsA(isA<CallException>()
       .having((error) => error.code, 'code', CallErrorCode.systemCallBusy));
+
+  for (final delay in [1900, 2100, null]) {
+    testWidgets('pre-join cleanup is bounded with stop delay $delay ms',
+        (tester) async {
+      controller.dispose();
+      controller = VideoServiceController(
+          lifecycleSource: CallLifecycleSource.nativeHost, transport: native);
+      final ended = <CallSummary>[];
+      controller.ended.listen(ended.add);
+      final id = await controller.beginWaiting(deferNativeWindow: true);
+      final first = Completer<void>(), retry = Completer<void>();
+      native.onStop =
+          () => native.stopped.length == 1 ? first.future : retry.future;
+      final ending =
+          controller.endCall(sessionId: id, reason: CallEndReason.rejected);
+      if (delay == null || delay > 2000) {
+        await tester.pump(const Duration(seconds: 2));
+        expect(native.stopped, [id, id]);
+        await tester.pump(Duration(milliseconds: (delay ?? 4000) - 2000));
+      } else {
+        await tester.pump(Duration(milliseconds: delay));
+        expect(native.stopped, [id]);
+      }
+      if (delay != null) first.complete();
+      await tester.pump();
+      expect(controller.state.hasWindow, isFalse);
+      await ending;
+      expect(
+          ended.single.releaseStatus,
+          delay == null
+              ? ReleaseStatus.releasedWithWarnings
+              : ReleaseStatus.released);
+      expect(native.calls.last.$2['sessionId'], isNull);
+      expect(native.calls.map((call) => call.$1), isNot(contains('leave')));
+      native.onStop = null;
+      final next = await controller.beginWaiting(deferNativeWindow: true);
+      if (!first.isCompleted) first.complete();
+      retry.complete();
+      native.change(id, SystemCallState.active);
+      await tester.pump();
+      expect(controller.state.sessionId, next);
+      expect(ended, hasLength(1));
+      await controller.hangup();
+    });
+  }
+
+  for (final retrySucceeds in [true, false]) {
+    test('stop failure retries same session, retry succeeds: $retrySucceeds',
+        () async {
+      final id = await controller.beginWaiting();
+      native.onStop = () async {
+        if (!retrySucceeds || native.stopped.length == 1) {
+          throw PlatformException(code: 'stop_failed');
+        }
+      };
+      await controller.hangup();
+      expect(native.stopped, [id, id]);
+      expect(
+          controller.state.lastSummary?.releaseStatus,
+          retrySucceeds
+              ? ReleaseStatus.released
+              : ReleaseStatus.releasedWithWarnings);
+      expect(controller.state.hasWindow, isFalse);
+    });
+  }
+
+  testWidgets('a real join keeps ownership when native leave times out',
+      (tester) async {
+    final id = (await controller.startCall()).sessionId;
+    final leave = Completer<void>();
+    native.handler = (method, _) async {
+      if (method == 'leave') await leave.future;
+      return null;
+    };
+    final failed = expectLater(
+        controller.hangup(),
+        throwsA(isA<CallException>()
+            .having((e) => e.code, 'code', CallErrorCode.cleanupFailed)));
+    await tester.pump(const Duration(seconds: 15));
+    await failed;
+    expect(controller.state.sessionId, id);
+    expect(native.stopped, isEmpty);
+    await expectLater(
+        controller.beginWaiting(),
+        throwsA(isA<CallException>()
+            .having((e) => e.code, 'code', CallErrorCode.busy)));
+    leave.complete();
+    await controller.hangup();
+    expect(controller.state.hasWindow, isFalse);
+  });
 
   for (final phone in [SystemCallState.active, SystemCallState.ringing]) {
     test('busy at entry: ${phone.name}', () async {

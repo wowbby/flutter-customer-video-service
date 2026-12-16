@@ -415,7 +415,13 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     case "getSystemCallState":
       let current = state(of: calls())
       if let id = args["sessionId"] as? String, !id.isEmpty {
-        if current == .idle { beginPhoneObservation(id) }
+        if current == .idle {
+          // A previous preflight stop may have timed out. Never replace a live RTC owner.
+          if let previous = observingSession, previous != id, gate.ticket == nil {
+            endPhoneObservation(previous)
+          }
+          beginPhoneObservation(id)
+        }
         if observingSession == id {
           refreshPhoneState()
           result(phoneState.rawValue)

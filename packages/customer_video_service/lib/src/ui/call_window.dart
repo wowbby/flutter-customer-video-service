@@ -833,9 +833,11 @@ class _CallPanelState extends State<_CallPanel> {
     ];
     final firstRow = [
       _CallControl(
-          label: media.muted ? '麦克风已关' : '麦克风已开',
+          label: controller.microphoneCaptureFailed
+              ? '麦克风异常'
+              : (media.muted ? '麦克风已关' : '麦克风已开'),
           icon: _CallGlyph.mic,
-          active: !media.muted,
+          active: !media.muted && !controller.microphoneCaptureFailed,
           small: small,
           onTap: canControl
               ? () => _run(() => controller.setMuted(!media.muted))
@@ -851,9 +853,11 @@ class _CallPanelState extends State<_CallPanel> {
           small: small,
           onTap: canControl ? () => _run(controller.toggleSpeaker) : null),
       _CallControl(
-          label: media.cameraEnabled ? '摄像头已开' : '摄像头已关',
+          label: controller.cameraCaptureFailed
+              ? '摄像头异常'
+              : (media.cameraEnabled ? '摄像头已开' : '摄像头已关'),
           icon: _CallGlyph.camera,
-          active: media.cameraEnabled,
+          active: media.cameraEnabled && !controller.cameraCaptureFailed,
           small: small,
           onTap: canControl
               ? () =>
@@ -891,12 +895,10 @@ class _CallPanelState extends State<_CallPanel> {
     final remoteTrack = state.media.trackStates[MediaTrack.remoteVideo];
     if (remoteTrack?.activity == TrackActivity.stopped) return '对方视频已暂停';
     if (remoteTrack?.activity == TrackActivity.failed) return '对方视频暂不可用';
-    if (state.media.trackStates[MediaTrack.localVideo]?.activity ==
-        TrackActivity.failed) {
+    if (widget.controller.cameraCaptureFailed) {
       return '摄像头采集失败';
     }
-    if (state.media.trackStates[MediaTrack.localAudio]?.activity ==
-        TrackActivity.failed) {
+    if (widget.controller.microphoneCaptureFailed) {
       return '麦克风采集失败';
     }
     return null;

@@ -812,9 +812,13 @@ internal class NativeCallWindow(
         val colWidth = rowWidth / 3
         val activeMic = state["muted"] != true
         val activeCam = state["cameraEnabled"] != false
+        val micFailed = state["microphoneCaptureFailed"] == true
+        val cameraFailed = state["cameraCaptureFailed"] == true
         val speakerActive = state["speaker"] == true
-        mic.bind(if (activeMic) "麦克风已开" else "麦克风已关", canControl, activeMic)
-        camera.bind(if (activeCam) "摄像头已开" else "摄像头已关", canControl, activeCam)
+        mic.bind(if (micFailed) "麦克风异常" else if (activeMic) "麦克风已开" else "麦克风已关",
+            canControl, activeMic && !micFailed)
+        camera.bind(if (cameraFailed) "摄像头异常" else if (activeCam) "摄像头已开" else "摄像头已关",
+            canControl, activeCam && !cameraFailed)
         val audioLabel = when (state["audioRoute"]) {
             "bluetooth" -> "蓝牙设备"
             "wired" -> "有线耳机"

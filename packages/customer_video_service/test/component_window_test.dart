@@ -515,6 +515,23 @@ void main() {
       expect(tester.getSize(primary), insetSize);
       expect(tester.element(primary), same(originallyMounted));
       expect(tester.element(secondary), same(originalInset));
+      transport.emit('mediaTrackState', session,
+          {'track': 'localAudio', 'state': 3, 'reason': 2});
+      transport.emit('mediaTrackState', session,
+          {'track': 'localVideo', 'state': 3, 'reason': 2});
+      await tester.pump();
+      expect(find.text('麦克风异常'), findsOneWidget);
+      expect(find.text('摄像头异常'), findsOneWidget);
+      expect(tester.getSize(secondary), callSize);
+      transport.emit('mediaTrackState', session,
+          {'track': 'localVideo', 'state': 2, 'reason': 0});
+      await tester.pump();
+      expect(find.text('摄像头已开'), findsOneWidget);
+      expect(find.text('麦克风异常'), findsOneWidget);
+      transport.emit('mediaTrackState', session,
+          {'track': 'localAudio', 'state': 2, 'reason': 0});
+      await tester.pump();
+      expect(find.text('麦克风已开'), findsOneWidget);
       await manager.setCameraEnabled(false);
       await tester.pump();
       InkWell flipControl() => tester.widget<InkWell>(find

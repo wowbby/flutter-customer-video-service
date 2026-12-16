@@ -443,9 +443,12 @@ final class HostCallOverlay: UIView {
     let usingSpeaker = snapshot["speaker"] as? Bool == true
     let speakerLabel = ["bluetooth": "蓝牙设备", "wired": "有线耳机"][route ?? ""] ??
       (usingSpeaker ? "扬声器已开" : "扬声器已关")
-    mic.configure(muted ? "麦克风已关" : "麦克风已开", active: !muted)
+    let micFailed = snapshot["microphoneCaptureFailed"] as? Bool == true
+    let cameraFailed = snapshot["cameraCaptureFailed"] as? Bool == true
+    mic.configure(micFailed ? "麦克风异常" : (muted ? "麦克风已关" : "麦克风已开"), active: !muted && !micFailed)
     speaker.configure(speakerLabel, active: usingSpeaker)
-    camera.configure(cameraEnabled ? "摄像头已开" : "摄像头已关", active: cameraEnabled)
+    camera.configure(cameraFailed ? "摄像头异常" : (cameraEnabled ? "摄像头已开" : "摄像头已关"),
+                     active: cameraEnabled && !cameraFailed)
     flip.configure("翻转摄像头", active: false)
     for button in [mic, speaker, camera, flip] {
       button.isHidden = !regularControls

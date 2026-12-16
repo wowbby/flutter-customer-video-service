@@ -84,6 +84,7 @@ class VideoServiceController extends SessionNotifier
         error: _manager.failure,
         context: _manager.context,
         connectionState: _manager.connectionState,
+        connectionReason: _manager.connectionReason,
         businessState: _manager.businessState,
         acceptedAt: _manager.acceptedAt,
         queue: _manager.queue,
@@ -113,6 +114,8 @@ class VideoServiceController extends SessionNotifier
   bool get previewMiniCard => _manager.previewMiniCard;
   Duration? get miniElapsedDuration => _manager.miniElapsedDuration;
   bool get miniRemoteVideo => _manager.miniRemoteVideo;
+  bool get microphoneCaptureFailed => _manager.microphoneCaptureFailed;
+  bool get cameraCaptureFailed => _manager.cameraCaptureFailed;
   String? get queueLabel => _manager.queueLabel;
 
   /// Queue or assignment text for the waiting view, null for its default label.

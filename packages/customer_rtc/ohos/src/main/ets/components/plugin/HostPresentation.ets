@@ -35,6 +35,8 @@ export class HostSnapshot {
   canControl: boolean = false;
   muted: boolean = false;
   cameraEnabled: boolean = true;
+  microphoneCaptureFailed: boolean = false;
+  cameraCaptureFailed: boolean = false;
   speaker: boolean = true;
   quality: string = '';
   bindingFailed: boolean = false;
@@ -133,6 +135,8 @@ export class HostSnapshot {
     this.canControl = call.argument('canControl') === true;
     this.muted = call.argument('muted') === true;
     this.cameraEnabled = call.argument('cameraEnabled') !== false;
+    this.microphoneCaptureFailed = call.argument('microphoneCaptureFailed') === true;
+    this.cameraCaptureFailed = call.argument('cameraCaptureFailed') === true;
     this.speaker = call.argument('speaker') !== false;
     this.quality = call.argument('quality') as string ?? '';
     this.bindingFailed = call.argument('bindingFailed') === true;

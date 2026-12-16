@@ -351,6 +351,12 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     cameraEnabled: false, speaker: false, quality: 'hd', bindingFailed: true});
   assert.deepEqual([rendered.canControl, rendered.muted, rendered.cameraEnabled, rendered.speaker, rendered.quality, rendered.bindingFailed],
     [true, true, false, false, 'hd', true]);
+  for (const [mic, camera] of [[true, false], [true, true], [false, true], [false, false]]) {
+    await invoke(mixed, 'updatePresentation', { sessionId: 'live', mode: 'full', primaryVideo: 'local',
+      showsCallSurface: true, microphoneCaptureFailed: mic, cameraCaptureFailed: camera });
+    assert.deepEqual([rendered.microphoneCaptureFailed, rendered.cameraCaptureFailed], [mic, camera]);
+    assert.deepEqual([rendered.muted, rendered.cameraEnabled, rendered.showsCameraOffBackground('local')], [false, true, false]);
+  }
   // Drive the same snapshot channel used by the app, including reopen and role swaps.
   for (const [primaryVideo, cameraEnabled, miniRemoteVideo, mode, showsCallSurface, expectedRole, cardAvatar] of [
     ['local',  false, true,  'full', true,  'local',  undefined],

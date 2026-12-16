@@ -21,6 +21,26 @@ void main() {
     await native.stream.close();
   });
 
+  test('connection reasons survive failure separately from SDK error codes',
+      () async {
+    final id = (await controller.startCall()).sessionId;
+    native.emit('connection', id, {'state': 'reconnecting', 'reason': 2});
+    expect(controller.state.connectionReason, 2);
+    native.emit('connection', id, {'state': 'connected'});
+    expect(controller.state.connectionReason, isNull);
+    native.emit('connection', id, {'state': 'failed', 'reason': 8});
+    await controller.hangup();
+    final summary = controller.state.lastSummary!;
+    expect(summary.connectionReason, 8);
+    expect(summary.error?.code, CallErrorCode.connectionFailed);
+    expect(summary.error?.vendorCode, isNull);
+    expect(controller.state.connectionReason, isNull);
+    await controller.startCall();
+    native.emit('connection', id, {'state': 'failed', 'reason': 9});
+    expect(controller.state.connectionReason, isNull);
+    await controller.hangup();
+  });
+
   test('credentials and renewal receive the same immutable call context',
       () async {
     controller.dispose();

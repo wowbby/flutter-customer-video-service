@@ -173,6 +173,100 @@ void main() {
     expect(view()['errorCode'], isNull);
   });
 
+  test('capture failures and recovery update each native control independently',
+      () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    await controller.acceptCall(sessionId: id);
+    controller.swapVideo();
+    final role = controller.primaryVideo.name;
+    void track(String name, int state) => transport.emit(
+        'mediaTrackState', id, {'track': name, 'state': state, 'reason': 2});
+    void check(bool microphone, bool camera) {
+      final view =
+          transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+      expect(view['microphoneCaptureFailed'], microphone);
+      expect(view['cameraCaptureFailed'], camera);
+      expect(view['cameraEnabled'], isTrue);
+      expect(view['muted'], isFalse);
+      expect(view['primaryVideo'], role);
+      expect(view['canControl'], isTrue);
+    }
+
+    track('localVideo', 3);
+    check(false, true);
+    track('localAudio', 3);
+    check(true, true);
+    track('localVideo', 2);
+    check(true, false);
+    track('localAudio', 1);
+    check(false, false);
+    track('localVideo', 3);
+    track('localAudio', 3);
+    await controller.setMuted(true);
+    await controller.setCameraEnabled(false);
+    final closed =
+        transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+    expect(closed['microphoneCaptureFailed'], isFalse);
+    expect(closed['cameraCaptureFailed'], isFalse);
+    expect(closed['muted'], isTrue);
+    expect(closed['cameraEnabled'], isFalse);
+  });
+
+  for (final disconnect in ['reconnecting', 'disconnected']) {
+    test('peer events during $disconnect cannot dismiss the reconnect notice',
+        () async {
+      controller = VideoServiceController(
+          transport: transport,
+          lifecycleSource: CallLifecycleSource.nativeHost,
+          credentialsProvider: (_) async => settings);
+      final id = (await controller.startCall()).sessionId;
+      await controller.acceptCall(sessionId: id);
+      void phase(CallPhase expected) {
+        expect(controller.state.phase, expected);
+        final view =
+            transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+        expect(view['phase'], expected.name);
+      }
+
+      void connection(String state) =>
+          transport.emit('connection', id, {'state': state});
+      void peer(String event) => transport.emit(event, id, {'uid': 83});
+      peer('remoteVideo');
+      connection(disconnect);
+      peer('remoteLeft');
+      phase(CallPhase.reconnecting);
+      expect(controller.state.media.remoteUid, isNull);
+      connection('connected');
+      phase(CallPhase.waiting);
+      peer('remoteJoined');
+      peer('remoteLeft');
+      connection(disconnect);
+      phase(CallPhase.reconnecting);
+      peer('remoteJoined');
+      phase(CallPhase.reconnecting);
+      peer('remoteVideo');
+      phase(CallPhase.reconnecting);
+      connection('connected');
+      phase(CallPhase.connected);
+      connection(disconnect);
+      transport.emit('mediaTrackState', id, {
+        'uid': 83,
+        'track': 'remoteVideo',
+        'state': 0,
+        'reason': 5,
+      });
+      phase(CallPhase.reconnecting);
+      connection('connected');
+      phase(CallPhase.connecting);
+      expect(controller.state.media.remoteUid, 83);
+      expect(controller.state.media.remoteVideo, isFalse);
+    });
+  }
+
   test('native presentation follows queue, answer and window rotation',
       () async {
     controller = VideoServiceController(
