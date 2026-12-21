@@ -39,6 +39,18 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   private var presentation: [String: Any] = [:]
   private var presentationReceivedAt = ProcessInfo.processInfo.systemUptime
   private var hostInBackground = false
+  private var backgroundAudio = BackgroundAudio()
+  private var waitingMic: WaitingMicrophone?
+  private var foregroundAdmission: SessionGate.Ticket?
+  private var deferredJoinConfirmed = false
+  private var audioInterrupted = false
+  private var deferredVideo: (facing: String?, quality: String?)?
+  private var inputCheck: DispatchWorkItem?
+  private var supportsBackgroundAudio: Bool {
+    (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String])?.contains("audio") == true
+  }
+  private var videoRetry: DispatchWorkItem?
+  private var pendingAudioEvent: [String: Any]?
   private var interruptedSessionIds = Set<String>()
   private var pendingBackgroundEvents = [String]()
   private let callObserver = CXCallObserver()
@@ -73,16 +85,61 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     self.requestPermission = requestPermission
     super.init()
     callObserver.setDelegate(self, queue: .main)
+    // AVAudioEngine posts from its internal queue. Synchronously tearing down
+    // a graph in this notification can deadlock the audio engine.
+    observers.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+      object: nil, queue: nil) { [weak self] notification in
+      guard let graph = notification.object as? AVAudioEngine else { return }
+      DispatchQueue.main.async { [weak self, weak graph] in
+        guard let self, let graph, let mic = self.waitingMic, mic.owns(graph), !mic.running,
+              self.gate.isCurrent(mic.ticket) else { return }
+        self.audioNeedsRestore = true
+        self.refreshPhoneState()
+      }
+    })
     for name in [AVAudioSession.interruptionNotification, AVAudioSession.mediaServicesWereResetNotification,
-                 AVAudioSession.routeChangeNotification, UIApplication.didBecomeActiveNotification] {
-      observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-        if name == UIApplication.didBecomeActiveNotification { self?.ringDismissedWhileInactive = false }
-        self?.refreshPhoneState()
+                 AVAudioSession.routeChangeNotification, UIApplication.didBecomeActiveNotification,
+                 UIScene.didActivateNotification] {
+      observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+        guard let self else { return }
+        let activated = name == UIApplication.didBecomeActiveNotification || name == UIScene.didActivateNotification
+        if activated { self.ringDismissedWhileInactive = false }
+        if let mic = self.waitingMic {
+          let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+          if name == AVAudioSession.interruptionNotification && type == AVAudioSession.InterruptionType.began.rawValue {
+            self.audioInterrupted = true
+            mic.pause()
+            self.audioNeedsRestore = true
+          } else if type == AVAudioSession.InterruptionType.ended.rawValue || activated ||
+                      name == AVAudioSession.mediaServicesWereResetNotification {
+            if name == AVAudioSession.mediaServicesWereResetNotification { mic.resetInput() }
+            self.audioInterrupted = false
+            if !mic.running || name == AVAudioSession.mediaServicesWereResetNotification {
+              self.audioNeedsRestore = true
+            }
+          }
+        }
+        if let ticket = self.gate.ticket, self.presentation["sessionId"] as? String == ticket.sessionId,
+           self.presentation["backgroundAudio"] as? Bool == true {
+          let ended = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.ended.rawValue
+          if ended || name == AVAudioSession.mediaServicesWereResetNotification {
+            self.backgroundAudio.expectLateAudioInterruption(ticket)
+            self.audioNeedsRestore = true
+          } else if activated && self.captureInterrupted && self.backgroundAudio.owner == ticket {
+            self.audioNeedsRestore = true
+          }
+        }
+        self.refreshPhoneState()
+        if activated && self.waitingMic == nil { self.prepareWaitingAudio() }
       })
     }
   }
 
-  deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
+  deinit {
+    waitingMic?.stop()
+    _ = waitingMic?.releaseSession()
+    for observer in observers { NotificationCenter.default.removeObserver(observer) }
+  }
 
   public func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
     refreshPhoneState(changed: SystemPhoneCall(call))
@@ -146,6 +203,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     }
     if next != phoneState {
       if next == .idle {
+        audioInterrupted = false
         ringDismissedAt = ProcessInfo.processInfo.systemUptime
         ringDismissedWhileInactive = UIApplication.shared.applicationState != .active
       } else {
@@ -168,32 +226,50 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         failJoin(ticket, code: "system_call_busy", message: "System phone call in progress")
         return
       }
+      if next == .ringing, let mic = waitingMic {
+        mic.pause()
+        audioNeedsRestore = true
+      }
       if next == .ringing, let engine {
         audioNeedsRestore = true
-        _ = engine.muteLocalAudioStream(true)
+        if waitingMic == nil { _ = engine.muteLocalAudioStream(true) }
         _ = engine.adjustPlaybackSignalVolume(0)
       }
     }
-    if next == .idle { restoreAudioIfNeeded(id, attemptsLeft: 3) }
+    if next == .idle {
+      restoreAudioIfNeeded(id, attemptsLeft: 3)
+      restoreVideoIfActive()
+    }
   }
 
   private func restoreAudioIfNeeded(_ id: String, attemptsLeft: Int) {
-    guard observingSession == id, phoneState == .idle, audioNeedsRestore, let engine,
-          !hostInBackground, UIApplication.shared.applicationState != .background else { return }
+    guard observingSession == id, phoneState == .idle, audioNeedsRestore, !audioInterrupted,
+          presentation["phase"] as? String != "ending",
+          engine != nil || waitingMic != nil,
+          backgroundAudio.owner?.sessionId == id ||
+          (!hostInBackground && UIApplication.shared.applicationState != .background) else { return }
     // AVAudioSession can dispatch a route notification in response to either operation.
     audioNeedsRestore = false
     let audio = AVAudioSession.sharedInstance()
     let restored: Bool
     do {
-      try audio.setActive(true)
-      let ports = audio.currentRoute.outputs.map { $0.portType }
-      let builtIn = !ports.isEmpty && ports.allSatisfy { [.builtInReceiver, .builtInSpeaker].contains($0) }
-      let capture = desiredMute || !captureInterrupted || engine.enableLocalAudio(true) == 0
-      if capture && !desiredMute { captureInterrupted = false }
-      let mic = engine.muteLocalAudioStream(desiredMute)
-      let playback = engine.adjustPlaybackSignalVolume(100)
-      let route = !builtIn || engine.setEnableSpeakerphone(desiredSpeaker) == 0
-      restored = capture && mic == 0 && playback == 0 && route
+      if let mic = waitingMic {
+        try mic.start(speaker: desiredSpeaker)
+        let playback = engine?.adjustPlaybackSignalVolume(100) ?? 0
+        restored = playback == 0 && mic.running
+        mic.block(desiredMute || !restored)
+        if restored { captureInterrupted = false }
+      } else if let engine {
+        try audio.setActive(true)
+        let ports = audio.currentRoute.outputs.map { $0.portType }
+        let builtIn = !ports.isEmpty && ports.allSatisfy { [.builtInReceiver, .builtInSpeaker].contains($0) }
+        let capture = desiredMute || !captureInterrupted || engine.enableLocalAudio(true) == 0
+        if capture && !desiredMute { captureInterrupted = false }
+        let mic = engine.muteLocalAudioStream(desiredMute)
+        let playback = engine.adjustPlaybackSignalVolume(100)
+        let route = !builtIn || engine.setEnableSpeakerphone(desiredSpeaker) == 0
+        restored = capture && mic == 0 && playback == 0 && route
+      } else { return }
     } catch {
       restored = false
     }
@@ -205,14 +281,62 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     audioNeedsRestore = true
     // Phone state can go idle before iOS releases audio. Also retry on audio/foreground notifications.
     guard attemptsLeft > 0, restoreRetry == nil else { return }
+    let original = gate.ticket
     let retry = DispatchWorkItem { [weak self] in
-      guard let self, self.observingSession == id else { return }
+      guard let self, self.observingSession == id, self.gate.ticket == original else { return }
       self.restoreRetry = nil
       guard self.state(of: self.calls()) == .idle else { self.refreshPhoneState(); return }
       self.restoreAudioIfNeeded(id, attemptsLeft: attemptsLeft - 1)
     }
     restoreRetry = retry
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
+  }
+
+  private func prepareWaitingAudio() {
+    guard gate.ticket == nil, !gate.cleaning, Self.sdkOwner == nil, Self.retirement.sessionId == nil,
+          let id = observingSession, !interruptedSessionIds.contains(id), supportsBackgroundAudio,
+          WaitingAudio.canStart(presentation, observed: id,
+            active: !hostInBackground && UIApplication.shared.applicationState == .active,
+            authorized: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+            phoneIdle: phoneState == .idle && state(of: calls()) == .idle),
+          let ticket = gate.reserve(id) else { return }
+    let microphone = WaitingMicrophone(ticket: ticket)
+    Self.sdkOwner = self
+    waitingMic = microphone
+    microphone.onFailure = { [weak self] in
+      guard let self, self.gate.isCurrent(ticket), self.waitingMic?.ticket == ticket else { return }
+      self.callback(ticket, type: "error", values: ["code": "sdkError", "details": ["operation": "audioCapture"]])
+      self.leave(id)
+    }
+    do {
+      try microphone.start(speaker: desiredSpeaker)
+      checkWaitingInput(ticket)
+    } catch {
+      // Foreground admission can still use the built-in SDK microphone.
+      leave(id, endObservation: false)
+    }
+    displayPresentation(announceWeak: false)
+  }
+
+  private func checkWaitingInput(_ ticket: SessionGate.Ticket) {
+    inputCheck?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.gate.isCurrent(ticket), let mic = self.waitingMic else { return }
+      if self.phoneState == .idle && !self.audioInterrupted && self.presentation["phase"] as? String != "ending" {
+        if !mic.healthy && self.restoreRetry == nil {
+          mic.pause()
+          self.audioNeedsRestore = true
+          self.restoreAudioIfNeeded(ticket.sessionId, attemptsLeft: 3)
+          if self.hostInBackground && !mic.running && self.restoreRetry == nil {
+            self.interruptForBackground(ticket.sessionId)
+            return
+          }
+        }
+      }
+      self.checkWaitingInput(ticket)
+    }
+    inputCheck = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
   }
 
   private func systemCallBusy() -> FlutterError { error("system_call_busy", "System phone call in progress") }
@@ -275,7 +399,10 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     onAdmissionLoading?(loading ? id : nil)
     let retry = presentation["errorCode"] as? String == "cleanupFailed"
     let hide = !retry && (pending || (ending && overlay.sessionId != id))
-    overlay.display(hide ? [:] : presentation, receivedAt: presentationReceivedAt, announceWeak: announceWeak)
+    var snapshot = presentation
+    snapshot["waitingMicrophoneActive"] = waitingMic?.running == true &&
+      presentation["waitingAudio"] as? Bool == true && !ending
+    overlay.display(hide ? [:] : snapshot, receivedAt: presentationReceivedAt, announceWeak: announceWeak)
   }
 
   /// Identify the outgoing container so an old transition cannot detach its successor.
@@ -309,8 +436,18 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       interruptedSessionIds = interruptedSessionIds.filter {
         $0 == presentedId || $0 == gate.ticket?.sessionId || pendingBackgroundEvents.contains($0)
       }
+      hostInBackground = true
+      cancelVideoRetry()
+      // A late presentation must never start the microphone in the background.
+      if let ticket = gate.ticket, !interruptedSessionIds.contains(ticket.sessionId), supportsBackgroundAudio,
+         (engine != nil && pendingJoin == nil) || waitingMic?.ticket == ticket,
+         backgroundAudio.enter(ticket, snapshot: presentation,
+           waitingCapture: (foregroundAdmission == ticket && engine != nil && pendingJoin == nil) ||
+             (waitingMic?.ticket == ticket && (waitingMic?.running == true || phoneState == .ringing || audioInterrupted)),
+           setVideo: { [self] enabled in deferredVideo != nil ? 0 : (engine?.enableLocalVideo(enabled) ?? 0) }) {
+        sendAudioEvent(ticket, background: true)
+      }
     }
-    hostInBackground = true
     enforceHostBackground()
   }
 
@@ -323,22 +460,80 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       deferred?.cancel()
     }
     hostInBackground = false
+    if backgroundAudio.owner != nil && captureInterrupted { audioNeedsRestore = true }
     ringDismissedWhileInactive = false
     phoneBackgroundSession = nil
     refreshPhoneState()
   }
 
+  private func sendAudioEvent(_ ticket: SessionGate.Ticket, background: Bool) {
+    guard gate.isCurrent(ticket) else { return }
+    let event = ["sessionId": ticket.sessionId, "type": background ? "hostAudioBackground" : "hostAudioForeground"]
+    if let sink { sink(event) } else { pendingAudioEvent = event }
+  }
+
+  private var cameraCanResume: Bool {
+    !hostInBackground && UIApplication.shared.applicationState == .active &&
+      phoneState == .idle && presentation["phase"] as? String != "ending"
+  }
+
+  private func cancelVideoRetry() {
+    videoRetry?.cancel()
+    videoRetry = nil
+  }
+
+  private func restoreVideoIfActive() {
+    // applicationWillEnterForeground precedes camera availability. Keep the
+    // foreground UI and the audio channel usable even if the camera lags.
+    guard let ticket = gate.ticket, cameraCanResume else { return }
+    guard engine != nil else {
+      if waitingMic?.ticket == ticket && backgroundAudio.resumeWaiting(ticket) {
+        sendAudioEvent(ticket, background: false)
+      }
+      return
+    }
+    // The first video publish uses updateChannel, which requires a joined
+    // channel. Do not consume the three camera attempts while still joining.
+    guard deferredVideo == nil || deferredJoinConfirmed else { return }
+    if backgroundAudio.resume(ticket, active: true, setVideo: setLocalVideo) != nil,
+       gate.isCurrent(ticket) {
+      sendAudioEvent(ticket, background: false)
+      bindVideos(force: true)
+    }
+    guard videoRetry == nil, backgroundAudio.canRetryCamera(ticket) else { return }
+    let retry = DispatchWorkItem { [weak self] in
+      guard let self, self.gate.isCurrent(ticket), self.engine != nil else { return }
+      self.videoRetry = nil
+      guard let status = self.backgroundAudio.retryCamera(ticket, active: self.cameraCanResume,
+              setVideo: self.setLocalVideo), self.gate.isCurrent(ticket) else { return }
+      if status == 0 {
+        self.bindVideos(force: true)
+      } else if self.backgroundAudio.canRetryCamera(ticket) {
+        self.restoreVideoIfActive()
+      } else {
+        self.callback(ticket, type: "mediaTrackState", values: ["track": "localVideo",
+          "state": AgoraVideoLocalState.failed.rawValue, "reason": AgoraLocalVideoStreamReason.captureFailure.rawValue,
+          "details": ["sdkCode": Int(status)]])
+        self.callback(ticket, type: "videoBindingError", values: ["role": "local", "details": ["sdkCode": Int(status)]])
+      }
+    }
+    videoRetry = retry
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: retry)
+  }
+
   private func enforceHostBackground() {
     guard hostInBackground, let id = gate.ticket?.sessionId ?? presentation["sessionId"] as? String else { return }
+    if gate.ticket == nil && presentation["phase"] as? String == "ending" { return }
     if observingSession == id {
       refreshPhoneState()
+      if backgroundAudio.owner?.sessionId == id { return }
       if phoneState != .idle { phoneBackgroundSession = id }
       // The decline/timeout callback can precede the scene's delayed background notification.
       if ringDismissedWhileInactive, let dismissed = ringDismissedAt, ProcessInfo.processInfo.systemUptime - dismissed < 0.4 {
         phoneBackgroundSession = id
       }
       if phoneBackgroundSession == id { return }
-      let staged = gate.ticket == nil && presentation["phase"] as? String == "waiting"
+      let staged = (gate.ticket == nil || (waitingMic != nil && engine == nil)) && presentation["phase"] as? String == "waiting"
       if engine != nil || staged {
         // Full-screen incoming-call UI can background the scene just before CallKit reports the ring.
         guard pendingPhoneBackgroundCheck == nil else { return }
@@ -391,6 +586,10 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       pendingPhoneEvent = nil
       events(event)
     }
+    if let event = pendingAudioEvent {
+      pendingAudioEvent = nil
+      events(event)
+    }
     refreshPhoneState()
     replayBackgroundEvents()
     return nil
@@ -430,15 +629,31 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       }
       result(current.rawValue)
     case "endSystemCallObservation":
-      if let id = args["sessionId"] as? String, gate.ticket?.sessionId != id { endPhoneObservation(id) }
+      if let id = args["sessionId"] as? String {
+        if waitingMic?.ticket.sessionId == id && engine == nil {
+          leave(id)
+        } else if gate.ticket?.sessionId != id { endPhoneObservation(id) }
+      }
       result(nil)
     case "join": join(args, result: result)
     case "updatePresentation":
       let id = args["sessionId"] as? String
-      if let active = gate.ticket, id != active.sessionId { result(nil); return }
+      if let active = gate.ticket, id != active.sessionId {
+        if id == nil && waitingMic?.ticket == active && engine == nil { leave(active.sessionId) }
+        else { result(nil); return }
+      }
       let previousTarget = overlay?.sessionId
       presentation = args
       presentationReceivedAt = ProcessInfo.processInfo.systemUptime
+      if let mic = waitingMic {
+        if args["phase"] as? String == "ending" {
+          // A suspended app might not get another Flutter method call.
+          // Repeated leave requests share the existing release result.
+          leave(mic.ticket.sessionId)
+        } else if engine == nil && !WaitingAudio.permitted(args, id: mic.ticket.sessionId) {
+          leave(mic.ticket.sessionId, endObservation: false)
+        }
+      } else if args["waitingAudio"] as? Bool == true { prepareWaitingAudio() }
       displayPresentation(announceWeak: true)
       if previousTarget != overlay?.sessionId { bindVideos() }
       enforceHostBackground()
@@ -454,18 +669,43 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       switch call.method {
       case "setMuted":
         guard let enabled = args["muted"] as? Bool else { result(error("invalid_arguments", "muted required")); return }
-        let suppress = phoneState == .ringing || audioNeedsRestore
+        let suppress = phoneState != .idle || audioNeedsRestore || audioInterrupted
         status = 0
-        if !enabled && !suppress && captureInterrupted {
+        if !enabled && !suppress && captureInterrupted && waitingMic == nil {
           status = engine.enableLocalAudio(true)
           if status == 0 { captureInterrupted = false }
         }
-        if status == 0 { status = engine.muteLocalAudioStream(suppress || enabled) }
-        if status == 0 { desiredMute = enabled }
+        // Custom tracks mute at their source. Do not switch the SDK's built-in
+        // microphone back on when the custom source resumes.
+        if status == 0 && waitingMic == nil { status = engine.muteLocalAudioStream(suppress || enabled) }
+        if status == 0 {
+          desiredMute = enabled
+          waitingMic?.block(enabled || suppress)
+        }
       case "setCameraEnabled":
         guard let enabled = args["enabled"] as? Bool else { result(error("invalid_arguments", "enabled required")); return }
-        status = engine.enableLocalVideo(enabled)
+        let recovering = gate.ticket.map(backgroundAudio.needsCameraRestore) == true
+        guard let changed = backgroundAudio.setCamera(enabled,
+            background: hostInBackground || UIApplication.shared.applicationState == .background,
+            setVideo: setLocalVideo) else {
+          result(error("host_background", "Camera unavailable in background")); return
+        }
+        status = changed
+        if recovering && changed == 0 {
+          cancelVideoRetry()
+          bindVideos(force: true)
+        }
       case "rebindVideo":
+        if let ticket = gate.ticket, backgroundAudio.needsCameraRestore(ticket) {
+          guard let code = backgroundAudio.retryCamera(ticket, active: cameraCanResume, manual: true,
+                  setVideo: setLocalVideo) else {
+            result(error("rtc_error", "Camera temporarily unavailable")); return
+          }
+          guard code == 0 else {
+            result(sdkError(Int(code), operation: "rebindVideo", recovery: "retryOperation")); return
+          }
+          cancelVideoRetry()
+        }
         let bindStatus = bindVideos(force: true)
         result(bindStatus == 0 ? nil : sdkError(Int(bindStatus), operation: "rebindVideo", recovery: "retryOperation"))
         return
@@ -474,10 +714,22 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
           result(error("invalid_arguments", "Unsupported video quality")); return
         }
         status = configureQuality(quality, engine)
-      case "switchCamera": status = engine.switchCamera()
+      case "switchCamera":
+        guard backgroundAudio.owner == nil, !hostInBackground, UIApplication.shared.applicationState != .background else {
+          result(error("host_background", "Camera unavailable in background")); return
+        }
+        status = engine.switchCamera()
       case "setSpeaker":
         guard let enabled = args["enabled"] as? Bool else { result(error("invalid_arguments", "enabled required")); return }
-        status = phoneState == .ringing || audioNeedsRestore ? 0 : engine.setEnableSpeakerphone(enabled)
+        if let mic = waitingMic, phoneState == .idle, !audioNeedsRestore {
+          do {
+            try mic.configureRoute(enabled)
+            try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
+            status = 0
+          } catch { status = -1 }
+        } else {
+          status = phoneState == .ringing || audioNeedsRestore ? 0 : engine.setEnableSpeakerphone(enabled)
+        }
         if status == 0 { desiredSpeaker = enabled }
       default:
         guard let token = args["token"] as? String, !token.isEmpty, token.utf8.count <= 8192 else { result(error("invalid_arguments", "token required")); return }
@@ -495,7 +747,21 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     if state(of: calls()) != .idle || (observingSession == id && phoneState == .active) {
       result(systemCallBusy()); return
     }
-    if hostInBackground || UIApplication.shared.applicationState == .background {
+    if args["waitingAudio"] as? Bool == true || waitingMic?.ticket.sessionId == id {
+      guard observingSession == id, presentation["sessionId"] as? String == id,
+            presentation["phase"] as? String == "joining",
+            presentation["businessState"] as? String == "accepted",
+            args["waitingAudio"] as? Bool == true else {
+        result(error("cancelled", "Session has not been admitted")); return
+      }
+    }
+    let prepared = WaitingAudio.canJoin(presentation, args: args, ticket: waitingMic?.ticket) &&
+      gate.ticket == waitingMic?.ticket && waitingMic?.running == true && !audioInterrupted
+    if UIApplication.shared.applicationState == .background && !hostInBackground && prepared {
+      hostDidEnterBackground()
+    }
+    if (hostInBackground || UIApplication.shared.applicationState == .background) &&
+       (!prepared || backgroundAudio.owner?.sessionId != id) {
       interruptForBackground(id)
       result(error("host_background", "App backgrounded during this session")); return
     }
@@ -532,10 +798,24 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     let sceneWindows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }
     let legacyWindow: UIWindow? = UIApplication.shared.delegate?.window ?? nil
     let hasHost = sceneWindows.contains { $0.isKeyWindow && $0.rootViewController != nil } || legacyWindow?.rootViewController != nil
-    guard hasHost else { result(error("missing_activity", "No foreground host")); return }
-    guard observingSession == nil || observingSession == id,
-          Self.sdkOwner == nil, Self.retirement.sessionId == nil, let ticket = gate.reserve(id) else {
-      result(error("busy", "A call is active or cleaning up")); return
+    guard hasHost || prepared else { result(error("missing_activity", "No foreground host")); return }
+    let ticket: SessionGate.Ticket
+    if prepared, let active = gate.ticket, engine == nil, pendingJoin == nil, Self.sdkOwner === self {
+      guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+            AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+        leave(id)
+        result(error("permission_denied", "Media permissions required")); return
+      }
+      ticket = active
+    } else {
+      if waitingMic?.ticket.sessionId == id, engine == nil, pendingJoin == nil, !hostInBackground {
+        leave(id, endObservation: false)
+      }
+      guard observingSession == nil || observingSession == id, Self.sdkOwner == nil,
+            Self.retirement.sessionId == nil, let reserved = gate.reserve(id) else {
+        result(error("busy", "A call is active or cleaning up")); return
+      }
+      ticket = reserved
     }
     beginPhoneObservation(id)
     Self.sdkOwner = self
@@ -548,6 +828,19 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       self.requestPermission(.audio) { [weak self] microphone in
         guard let self = self, self.canContinueJoin(ticket) else { return }
         guard microphone else { self.failJoin(ticket, code: "permission_denied", message: "Microphone permission denied"); return }
+        if let microphone = self.waitingMic,
+           WaitingAudio.useNativeMic(active: UIApplication.shared.applicationState == .active,
+             hostBackground: self.hostInBackground, retained: self.backgroundAudio.owner != nil,
+             interrupted: self.audioInterrupted || self.audioNeedsRestore) {
+          // No permission awaits or asynchronous work between this handoff and
+          // joinChannel. Keep the same ticket through the SDK's joined event.
+          self.inputCheck?.cancel()
+          self.inputCheck = nil
+          self.waitingMic = nil
+          microphone.stop()
+          _ = microphone.releaseSession()
+          self.foregroundAdmission = ticket
+        }
         let delegate = CallDelegate(owner: self, ticket: ticket)
         self.delegate = delegate
         let config = AgoraRtcEngineConfig()
@@ -558,29 +851,27 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         config.logConfig = log
         let engine = AgoraRtcEngineKit.sharedEngine(with: config, delegate: delegate)
         self.engine = engine
-        let route = engine.setDefaultAudioRouteToSpeakerphone(true)
-        guard route == 0 else { self.failJoin(ticket, code: "sdkError", message: "Audio route initialization failed", sdkCode: Int(route)); return }
-        let video = engine.enableVideo()
-        guard video == 0 else { self.failJoin(ticket, code: "sdkError", message: "Video initialization failed", sdkCode: Int(video)); return }
-        if let facing = facing {
-          let camera = AgoraCameraCapturerConfiguration()
-          camera.cameraDirection = facing == "rear" ? .rear : .front
-          let status = engine.setCameraCapturerConfiguration(camera)
-          guard status == 0 else { self.failJoin(ticket, code: "sdkError", message: "Camera configuration failed", sdkCode: Int(status)); return }
-        }
-        if let quality = quality {
-          let status = self.configureQuality(quality, engine)
-          guard status == 0 else { self.failJoin(ticket, code: "sdkError", message: "Video quality configuration failed", sdkCode: Int(status)); return }
-        }
-        self.bindVideos()
+        let audio = self.waitingMic?.prepareTrack(on: engine) ?? engine.setDefaultAudioRouteToSpeakerphone(true)
+        guard audio == 0 else { self.failJoin(ticket, code: "sdkError", message: "Audio initialization failed", sdkCode: Int(audio)); return }
         guard self.canContinueJoin(ticket) else { return }
-        let preview = engine.startPreview()
-        guard preview == 0 else { self.failJoin(ticket, code: "sdkError", message: "Preview initialization failed", sdkCode: Int(preview)); return }
+        if self.backgroundAudio.owner == ticket || self.hostInBackground ||
+           (self.waitingMic != nil && UIApplication.shared.applicationState != .active) {
+          self.deferredVideo = (facing, quality)
+          self.backgroundAudio.deferCamera(ticket)
+        } else {
+          let video = self.prepareVideo(engine, facing: facing, quality: quality)
+          guard video == 0 else { self.failJoin(ticket, code: "sdkError", message: "Video initialization failed", sdkCode: Int(video)); return }
+        }
         let options = AgoraRtcChannelMediaOptions()
         options.channelProfile = .communication
         options.clientRoleType = .broadcaster
-        options.publishCameraTrack = true
-        options.publishMicrophoneTrack = true
+        options.publishCameraTrack = self.deferredVideo == nil
+        options.publishMicrophoneTrack = self.waitingMic == nil
+        if let track = self.waitingMic?.track {
+          options.publishCustomAudioTrack = true
+          options.publishCustomAudioTrackId = track
+          options.enableAudioRecordingOrPlayout = true
+        }
         options.autoSubscribeAudio = false
         options.autoSubscribeVideo = false
         guard self.canContinueJoin(ticket) else { return }
@@ -591,8 +882,48 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     }
   }
 
+  private func prepareVideo(_ engine: AgoraRtcEngineKit, facing: String?, quality: String?) -> Int32 {
+    var code = engine.enableVideo()
+    if code == 0, let facing {
+      let camera = AgoraCameraCapturerConfiguration()
+      camera.cameraDirection = facing == "rear" ? .rear : .front
+      code = engine.setCameraCapturerConfiguration(camera)
+    }
+    if code == 0, let quality { code = configureQuality(quality, engine) }
+    guard code == 0 else { return code }
+    bindVideos()
+    return engine.startPreview()
+  }
+
+  private func setLocalVideo(_ enabled: Bool) -> Int32 {
+    guard let engine else { return -1 }
+    guard let pending = deferredVideo else { return engine.enableLocalVideo(enabled) }
+    guard enabled else { return 0 }
+    guard cameraCanResume else { return -1 }
+    var code = prepareVideo(engine, facing: pending.facing, quality: pending.quality)
+    if code == 0 {
+      let options = AgoraRtcChannelMediaOptions()
+      options.publishCameraTrack = true
+      code = engine.updateChannel(with: options)
+    }
+    if code == 0, let uid = remoteUid { code = engine.muteRemoteVideoStream(uid, mute: false) }
+    if code == 0 {
+      deferredVideo = nil
+    } else {
+      // A partial enable must not leave the camera capturing while retrying.
+      _ = engine.stopPreview()
+      _ = engine.disableVideo()
+    }
+    return code
+  }
+
   private func canContinueJoin(_ ticket: SessionGate.Ticket) -> Bool {
     guard gate.isCurrent(ticket) else { return false }
+    if (hostInBackground || UIApplication.shared.applicationState == .background) &&
+       !(waitingMic?.ticket == ticket && backgroundAudio.owner == ticket) {
+      failJoin(ticket, code: "host_background", message: "App backgrounded during admission")
+      return false
+    }
     guard state(of: calls()) == .idle else {
       failJoin(ticket, code: "system_call_busy", message: "System phone call in progress")
       return false
@@ -630,13 +961,39 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       completion?(lastReleasedId == id ? lastReleaseStatus : "released")
       return
     }
+    cancelVideoRetry()
+    backgroundAudio = BackgroundAudio()
+    pendingAudioEvent = nil
     let cancelledJoin = pendingJoin; pendingJoin = nil
     var policy = CleanupPolicy()
+    inputCheck?.cancel()
+    inputCheck = nil
+    let microphone = waitingMic
+    // Releasing the tap may remove our last execution source. Only request
+    // the time needed to destroy an existing background engine.
+    var task = UIBackgroundTaskIdentifier.invalid
+    func finishTask() {
+      guard task != .invalid else { return }
+      UIApplication.shared.endBackgroundTask(task)
+      task = .invalid
+    }
+    if microphone != nil && engine != nil && hostInBackground {
+      task = UIApplication.shared.beginBackgroundTask(withName: "customer_rtc.leave", expirationHandler: finishTask)
+    }
+    waitingMic = nil
+    microphone?.stop()
+    audioInterrupted = false
+    let hadVideo = deferredVideo == nil
+    deferredVideo = nil
+    foregroundAdmission = nil
+    deferredJoinConfirmed = false
     let retiringEngine = engine
     if let engine = retiringEngine {
       engine.delegate = nil
-      policy.stop(engine.stopPreview())
-      policy.stop(engine.enableLocalVideo(false))
+      if hadVideo {
+        policy.stop(engine.stopPreview())
+        policy.stop(engine.enableLocalVideo(false))
+      }
       policy.stop(engine.enableLocalAudio(false))
       policy.stop(engine.setupLocalVideo(nil))
       if let uid = remoteUid {
@@ -644,10 +1001,12 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         policy.stop(engine.setupRemoteVideo(canvas))
       }
       policy.stop(engine.leaveChannel(nil))
+      if let track = microphone?.track { policy.stop(engine.destroyCustomAudioTrack(track)) }
     }
     engine = nil; delegate = nil; remoteUid = nil; hasRemoteFrame = false
     boundLocal = nil; boundRemote = nil; localBound = false; boundUid = nil; expectedPeer = nil
     let finish = { [self] () -> String in
+      if microphone?.releaseSession() == false { policy.stop(-1) }
       policy.destroyReturned()
       let status = policy.releaseStatus!
       lastReleasedId = id
@@ -659,7 +1018,10 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       return status
     }
     if retiringEngine != nil {
-      Self.retirement.start(id, destroy: { AgoraRtcEngineKit.destroy() }, finish: finish, completion: completion)
+      Self.retirement.start(id, destroy: { AgoraRtcEngineKit.destroy() }, finish: {
+        defer { finishTask() }
+        return finish()
+      }, completion: completion)
     } else {
       let status = finish()
       completion?(status)
@@ -685,13 +1047,13 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   }
 
   @discardableResult private func bindVideos(force: Bool = false) -> Int32 {
-    guard let engine = engine, let ticket = gate.ticket else { return 0 }
+    guard let engine = engine, let ticket = gate.ticket, deferredVideo == nil else { return 0 }
     var failure: Int32 = 0
     func report(_ code: Int32, _ role: String, _ target: UIView?) {
       if code != 0 {
         failure = code
         callback(ticket, type: "videoBindingError", values: ["role": role, "details": ["sdkCode": Int(code)]])
-      } else if target != nil {
+      } else if target != nil && !(role == "local" && backgroundAudio.needsCameraRestore(ticket)) {
         callback(ticket, type: "videoBound", values: ["role": role])
       }
     }
@@ -717,11 +1079,25 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     guard gate.isCurrent(ticket) else { return }
     var event = values; event["type"] = type; event["sessionId"] = ticket.sessionId; emit(event)
   }
+  fileprivate func admitted(_ ticket: SessionGate.Ticket, uid: UInt) {
+    guard gate.isCurrent(ticket), let engine, presentation["phase"] as? String != "ending" else { return }
+    if let mic = waitingMic {
+      refreshPhoneState()
+      guard gate.isCurrent(ticket) else { return }
+      mic.joined(ticket, engine: engine, muted: desiredMute || audioInterrupted || audioNeedsRestore || phoneState != .idle)
+    }
+    callback(ticket, type: "joined", values: ["uid": uid])
+    if deferredVideo != nil {
+      deferredJoinConfirmed = true
+      restoreVideoIfActive()
+    }
+  }
+
   fileprivate func peerJoined(_ ticket: SessionGate.Ticket, uid: UInt) {
     guard gate.isCurrent(ticket), remoteUid == nil, expectedPeer == nil || expectedPeer == uid,
           let engine = engine else { return }
     let audio = engine.muteRemoteAudioStream(uid, mute: false)
-    let status = audio == 0 ? engine.muteRemoteVideoStream(uid, mute: false) : audio
+    let status = audio == 0 && deferredVideo == nil ? engine.muteRemoteVideoStream(uid, mute: false) : audio
     guard status == 0 else {
       _ = engine.muteRemoteAudioStream(uid, mute: true)
       _ = engine.muteRemoteVideoStream(uid, mute: true)
@@ -749,9 +1125,10 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       // Capture can lose the device before CallKit delivers the incoming-call observation.
       captureInterrupted = true
       let justDismissed = ringDismissedAt.map { ProcessInfo.processInfo.systemUptime - $0 < 2 } ?? false
-      if phoneState == .ringing || audioNeedsRestore || justDismissed {
+      let delayed = backgroundAudio.consumeLateAudioInterruption(ticket)
+      if phoneState == .ringing || audioNeedsRestore || justDismissed || delayed {
         audioNeedsRestore = true
-        if phoneState == .idle { refreshPhoneState() }
+        if phoneState == .idle && restoreRetry == nil && (justDismissed || delayed) { refreshPhoneState() }
       }
     } else if state == .recording || state == .encoding {
       captureInterrupted = false
@@ -795,7 +1172,7 @@ private final class CallDelegate: NSObject, AgoraRtcEngineDelegate {
     deliver { $0.remoteTrack($1, uid: uid, state: state.rawValue, reason: reason.rawValue) }
   }
 
-  func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) { deliver { $0.callback($1, type: "joined", values: ["uid": uid]) } }
+  func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) { deliver { $0.admitted($1, uid: uid) } }
   func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) { deliver { $0.peerJoined($1, uid: uid) } }
   func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) { deliver { $0.peerLeft($1, uid: uid) } }
   func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoFrameOfUid uid: UInt, size: CGSize, elapsed: Int) { deliver { $0.peerFrame($1, uid: uid) } }

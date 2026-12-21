@@ -59,7 +59,21 @@ MaterialApp(
 
 请将 `VideoServiceHost` 放在 `MaterialApp.builder` 的根级，业务页的 `SafeArea` 放在它内部。独立原生宿主需提供覆盖完整窗口的容器。Android 宿主保留业务根节点原有的 Insets 处理；iOS 原生导航使用全屏状态回调切换系统栏外观；鸿蒙的 FlutterPage 入口按通话状态扩展系统安全区。对应接线见上表。
 
-上例启用 `nativeHost`，适用于以上混合宿主。切换容器只交接画布，真实 App 进入后台由宿主上报。纯 Flutter 宿主可沿用默认 `CallLifecycleSource.flutter`。必须在后台结束策略的对应平台接线完成后启用原生模式。
+上例启用 `nativeHost`，适用于以上混合宿主。切换容器只交接画布，真实 App 进入后台由宿主上报。纯 Flutter 宿主可沿用默认 `CallLifecycleSource.flutter`。
+
+### 退后台继续等待和通话
+
+混合宿主完成上表的平台接线后，在创建控制器时同时传入 `lifecycleSource: CallLifecycleSource.nativeHost` 和 `keepAudioInBackground: true`。Android 在前台启动麦克风服务，iOS 宿主需启用后台音频，鸿蒙需声明 VoIP 长时任务并接入通话媒体会话。该选项默认关闭。
+
+已接听且已入房的通话可直接保留语音。若还要支持等待时切换应用，请按以下顺序接入。
+
+1. 在前台完成授权，确认业务已受理本次呼叫且原生等待窗口可见。对等待准入的会话调用 `controller.prepareWaitingAudio(sessionId: id)`。返回 `true` 表示已向原生请求准备音频。进入后台后，以当前会话的 `state.media.backgroundAudioActive` 判断是否成功保留。
+2. Android 启动前台服务，等待期间不开麦。iOS 和鸿蒙提前开启系统麦克风并在等待窗口提示用户，采集帧立即丢弃。三端接听前均不入房、不发流、不保存音频。宿主继续处理回铃、业务信令、排队超时和取消。
+3. 确认同一会话已接听后停止回铃，使用 `CallBusinessState.accepted` 和有效凭据准入。后台首次入房仅开语音，入房成功后沿用已接通通话的后台策略。权限流程未完成、业务未确认、尚未准备或原生无法保留音频时，退后台仍会结束呼叫。取消、超时、退出账号均需走组件结束流程释放资源。
+
+切换应用或锁屏后，原生暂停本机摄像头，保留麦克风的静音选择和当前频道。窗口仅在 App 内显示。返回前台后恢复原来的全屏或小窗，用户先前已关闭的摄像头保持关闭。宿主应及时补查错过的业务信令。系统中断、进程被终止或网络不可用时，无法保证持续接通。
+
+宿主可通过 `state.media.backgroundAudioActive` 观察后台语音模式。`cameraEnabled` 记录用户选择，实际采集状态见 `trackStates`。后台期间保持续期、坐席挂断和系统电话处理，媒体控件暂不可操作。不要因页面隐藏或摄像头暂停向业务侧发送挂断。
 
 ### 系统电话和视频客服
 
@@ -67,7 +81,7 @@ MaterialApp(
 
 宿主处理新的来电邀请时可以先 `await controller.checkSystemCallAvailable()`，对已有组件会话的本地接听使用 `await controller.acceptCall(sessionId: id)`，成功后再通知业务端接听。远端坐席的既有接听信令继续使用 `updateBusinessState`。占线时由宿主向业务服务回忙。
 
-已建立的会话遇到响铃时，宿主通过 `state.systemCallRinging` 观察临时中断。拒接或未接保留会话，组件恢复此前的麦克风和输出设置。用户接起系统电话时，组件释放音视频；宿主从 `ended` 获取 `CallEndReason.systemCall` 并同步坐席。该原因也可出现在入房前被拦截的摘要中，此时 `error.code` 为 `systemCallBusy`。应用自身普通退后台仍按 `background` 结束；鸿蒙宿主在所属 Ability 销毁时调用 `CustomerRtcHost.shared.destroy()`。
+已建立的会话遇到响铃时，宿主通过 `state.systemCallRinging` 观察临时中断。拒接或未接保留会话，组件恢复此前的麦克风和输出设置。用户接起系统电话时，组件释放音视频。宿主从 `ended` 获取 `CallEndReason.systemCall` 并同步坐席。该原因也可出现在入房前被拦截的摘要中，此时 `error.code` 为 `systemCallBusy`。鸿蒙宿主在所属 Ability 销毁时调用 `CustomerRtcHost.shared.destroy()`。
 
 `CallMediaOptions` 可独立配置主画面、初始摄像头与清晰度。上例按本 Demo 选择本地主画面、后摄、高清。省略时，组件沿用远端主画面及 SDK 采集和编码默认值。标清目标 640×360，高清目标 1280×720，均为 15 fps。
 

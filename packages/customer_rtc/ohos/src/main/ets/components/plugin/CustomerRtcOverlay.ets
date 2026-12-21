@@ -300,6 +300,10 @@ export struct CustomerRtcOverlay {
         this.avatar()
         Text(this.state.queueLabel || '等待坐席接听，请稍等…').fontSize(13).lineHeight(18).fontColor(Color.White)
           .textAlign(TextAlign.Center).width(Math.min(187.5, this.panelWidth() * 0.86))
+        if (this.state.waitingAudio && !this.state.accepted) {
+          Text('等待时使用麦克风，接通后才发送语音').fontSize(12).fontColor('#E6FFFFFF')
+            .textAlign(TextAlign.Center).width(this.panelWidth() * 0.88)
+        }
       }.position({ x: '50%', y: this.panelHeight() < 360 ? 48 : Math.max(54,this.viewportHeight * 250 / 812 - this.insetY) })
         .markAnchor({ x: '50%', y: 0 })
       Column() { this.endControl() }.position({ x: '50%', y: this.panelHeight() - this.controlBottom() })

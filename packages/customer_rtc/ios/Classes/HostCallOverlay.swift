@@ -397,7 +397,8 @@ final class HostCallOverlay: UIView {
     cardGradient.isHidden = cardShowsVideo
     cardGradient.colors = mediaCard ? insetGradient.colors : waitingColors
     CATransaction.commit()
-    let label = mediaCard ? (probe ? "无媒体测试" : "通话中") : "等待接听"
+    let preparingAudio = snapshot["waitingMicrophoneActive"] as? Bool == true
+    let label = mediaCard ? (probe ? "无媒体测试" : "通话中") : (preparingAudio ? "麦克风已开" : "等待接听")
     miniCard.accessibilityLabel = label + "，恢复全屏"
     cardCaption.backgroundColor = mediaCard ? insetTime.backgroundColor : waitingCaptionColor
     cardCaption.font = cardReceivesVideo ? insetTime.font : .systemFont(ofSize: 14, weight: .medium)
@@ -406,7 +407,8 @@ final class HostCallOverlay: UIView {
     waitingBackground.isHidden = !waiting
     avatar.isHidden = !waiting
     waitingLabel.isHidden = !waiting
-    let waitText = snapshot["queueLabel"] as? String ?? "等待坐席接听，请稍等…"
+    var waitText = snapshot["queueLabel"] as? String ?? "等待坐席接听，请稍等…"
+    if preparingAudio { waitText += "\n麦克风已开启，接听后传音" }
     let paragraph = NSMutableParagraphStyle()
     paragraph.alignment = .center
     paragraph.minimumLineHeight = 18

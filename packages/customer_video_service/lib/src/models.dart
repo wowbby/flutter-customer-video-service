@@ -347,6 +347,7 @@ class CallMediaState {
       required this.remoteUid,
       required this.remoteVideo,
       this.controlsReady = false,
+      this.backgroundAudioActive = false,
       this.quality,
       this.audioRoute,
       this.localWeak = false,
@@ -356,6 +357,11 @@ class CallMediaState {
   final bool muted, cameraEnabled, speaker, remoteVideo;
   final int? remoteUid;
   final bool controlsReady, localWeak, remoteWeak;
+
+  /// The native host retained this waiting or connected session in the
+  /// background. This does not imply admission or microphone publication.
+  /// [cameraEnabled] represents the user's choice for the foreground.
+  final bool backgroundAudioActive;
   final VideoQuality? quality;
 
   /// Observed by the SDK. Null until a route is reported.

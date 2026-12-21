@@ -1,0 +1,344 @@
+import Foundation
+
+/// Main-thread state for one RTC session. The camera preference belongs to the
+/// user, so temporarily stopping capture must not toggle the call's UI state.
+final class BackgroundAudio {
+  private(set) var owner: SessionGate.Ticket?
+  private var cameraEnabled = true
+  private var pendingCamera: SessionGate.Ticket?
+  private var attemptsLeft = 0
+  private var delayedAudio: (ticket: SessionGate.Ticket, deadline: TimeInterval)?
+
+  func setCamera(_ enabled: Bool, background: Bool, setVideo: (Bool) -> Int32) -> Int32? {
+    // A method sent just before backgrounding can arrive after suspension.
+    if owner != nil {
+      cameraEnabled = enabled
+      return 0
+    }
+    guard !background || !enabled else { return nil }
+    let status = setVideo(enabled)
+    if status == 0 {
+      pendingCamera = nil
+      cameraEnabled = enabled
+    }
+    return status
+  }
+
+  func enter(_ ticket: SessionGate.Ticket, snapshot: [String: Any], waitingCapture: Bool = false, setVideo: (Bool) -> Int32) -> Bool {
+    // The waiting flag alone never permits a background transition. Its owner
+    // must already have started authorized foreground capture for this ticket.
+    guard owner == nil, snapshot["sessionId"] as? String == ticket.sessionId,
+          snapshot["backgroundAudio"] as? Bool == true || (waitingCapture && WaitingAudio.permitted(snapshot, id: ticket.sessionId)),
+          snapshot["phase"] as? String != "ending",
+          !cameraEnabled || setVideo(false) == 0 else { return false }
+    owner = ticket
+    pendingCamera = nil
+    delayedAudio = nil
+    return true
+  }
+
+  func deferCamera(_ ticket: SessionGate.Ticket) {
+    guard cameraEnabled, owner == nil else { return }
+    pendingCamera = ticket
+    attemptsLeft = 3
+  }
+
+  func resumeWaiting(_ ticket: SessionGate.Ticket) -> Bool {
+    guard owner == ticket else { return false }
+    owner = nil
+    return true
+  }
+
+  /// nil means no transition. A nonzero SDK status is a recoverable video
+  /// failure and must not tear down the audio conversation.
+  func resume(_ ticket: SessionGate.Ticket, active: Bool, setVideo: (Bool) -> Int32) -> Int32? {
+    guard active, owner == ticket else { return nil }
+    owner = nil
+    expectLateAudioInterruption(ticket)
+    guard cameraEnabled else { return 0 }
+    pendingCamera = ticket
+    attemptsLeft = 3
+    return retryCamera(ticket, active: active, setVideo: setVideo)
+  }
+
+  func needsCameraRestore(_ ticket: SessionGate.Ticket) -> Bool {
+    pendingCamera == ticket && owner == nil && cameraEnabled
+  }
+
+  func canRetryCamera(_ ticket: SessionGate.Ticket) -> Bool {
+    needsCameraRestore(ticket) && attemptsLeft > 0
+  }
+
+  func retryCamera(_ ticket: SessionGate.Ticket, active: Bool, manual: Bool = false,
+                   setVideo: (Bool) -> Int32) -> Int32? {
+    guard active, needsCameraRestore(ticket), manual || attemptsLeft > 0 else { return nil }
+    if !manual { attemptsLeft -= 1 }
+    let status = setVideo(true)
+    if status == 0 { pendingCamera = nil }
+    return status
+  }
+
+  // The SDK may report deviceBusy after iOS says the interruption ended.
+  // Only one such callback may initiate recovery per foreground/resume event.
+  func expectLateAudioInterruption(_ ticket: SessionGate.Ticket,
+                                   now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    delayedAudio = (ticket, now + 5)
+  }
+
+  func consumeLateAudioInterruption(_ ticket: SessionGate.Ticket,
+                                    now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+    guard let pending = delayedAudio, pending.ticket == ticket else { return false }
+    delayedAudio = nil
+    return now <= pending.deadline
+  }
+}
+
+/// Permissions are scoped to one observed session and are never inferred from
+/// a join request or from the presence of a camera view.
+enum WaitingAudio {
+  static func permitted(_ snapshot: [String: Any], id: String) -> Bool {
+    guard !id.isEmpty, snapshot["sessionId"] as? String == id,
+          snapshot["waitingAudio"] as? Bool == true,
+          snapshot["admissionPending"] as? Bool != true,
+          snapshot["probe"] as? Bool != true,
+          let phase = snapshot["phase"] as? String else { return false }
+    return phase == "waiting" || phase == "joining"
+  }
+
+  static func canStart(_ snapshot: [String: Any], observed: String?, active: Bool,
+                       authorized: Bool, phoneIdle: Bool) -> Bool {
+    guard let id = observed else { return false }
+    return active && authorized && phoneIdle && snapshot["phase"] as? String == "waiting" &&
+      permitted(snapshot, id: id)
+  }
+
+  // Foreground joins should retain the SDK's built-in audio processing.
+  // An inactive app can already be on its way to the background.
+  static func useNativeMic(active: Bool, hostBackground: Bool, retained: Bool,
+                           interrupted: Bool) -> Bool {
+    active && !hostBackground && !retained && !interrupted
+  }
+
+  static func canJoin(_ snapshot: [String: Any], args: [String: Any], ticket: SessionGate.Ticket?) -> Bool {
+    guard let ticket, args["sessionId"] as? String == ticket.sessionId,
+          args["waitingAudio"] as? Bool == true else { return false }
+    return snapshot["phase"] as? String == "joining" &&
+      snapshot["businessState"] as? String == "accepted" && permitted(snapshot, id: ticket.sessionId)
+  }
+}
+
+/// Host clock boundaries prevent a tap containing pre-answer or muted samples
+/// from being forwarded when it is delivered after the user becomes audible.
+struct AudioPublication {
+  let owner: SessionGate.Ticket
+  private(set) var joined = false
+  private var earliest: UInt64?
+  private var closed = false
+
+  init(_ owner: SessionGate.Ticket) { self.owner = owner }
+
+  mutating func admit(_ ticket: SessionGate.Ticket, muted: Bool, now: UInt64) {
+    guard ticket == owner, !closed, !joined else { return }
+    joined = true
+    setBlocked(muted, now: now)
+  }
+
+  mutating func setBlocked(_ blocked: Bool, now: UInt64) {
+    if blocked || !joined || closed { earliest = nil }
+    else if earliest == nil { earliest = now }
+  }
+
+  func permits(_ time: UInt64) -> Bool {
+    guard let earliest else { return false }
+    return time > earliest
+  }
+
+  mutating func close() {
+    closed = true
+    earliest = nil
+  }
+}
+
+#if os(iOS)
+import AVFoundation
+import AgoraRtcKit
+import Accelerate
+
+/// A single input tap spans queue, admission and conversation. The SDK owns
+/// remote playout only. No input samples are read until channel admission.
+final class WaitingMicrophone {
+  let ticket: SessionGate.Ticket
+  private var input: AVAudioEngine?
+  private let session = AVAudioSession.sharedInstance()
+  private var original: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
+  private let mutex = NSLock()
+  private var publication: AudioPublication
+  private var destination: ((UnsafeMutableRawPointer, Int, Int) -> Int32)?
+  private var generation = 0
+  private var failureCount = 0
+  private var lastInput: TimeInterval?
+  var onFailure: (() -> Void)?
+  private(set) var track: Int?
+  var running: Bool { input?.isRunning == true }
+  func owns(_ graph: AVAudioEngine) -> Bool { graph === input }
+  var healthy: Bool {
+    guard running else { return false }
+    mutex.lock()
+    defer { mutex.unlock() }
+    return lastInput.map { ProcessInfo.processInfo.systemUptime - $0 < 2 } ?? false
+  }
+
+  init(ticket: SessionGate.Ticket) {
+    self.ticket = ticket
+    publication = AudioPublication(ticket)
+  }
+
+  func start(speaker: Bool) throws {
+    if original == nil { original = (session.category, session.mode, session.categoryOptions) }
+    try configureRoute(speaker)
+    try session.setActive(true)
+    if running { return }
+    removeInput()
+    let graph = AVAudioEngine()
+    let node = graph.inputNode
+    let format = node.outputFormat(forBus: 0)
+    let frequency = Int(format.sampleRate)
+    guard [8000, 16000, 32000, 44100, 48000].contains(frequency),
+          format.commonFormat == .pcmFormatFloat32, format.channelCount > 0, !format.isInterleaved else {
+      throw NSError(domain: "customer_rtc.audioFormat", code: -1)
+    }
+    let revision = generation
+    node.installTap(onBus: 0, bufferSize: AVAudioFrameCount(frequency / 100), format: format) { [weak self] pcm, stamp in
+      self?.consume(pcm, stamp: stamp, frequency: frequency, revision: revision)
+    }
+    input = graph
+    graph.prepare()
+    try graph.start()
+  }
+
+  func configureRoute(_ speaker: Bool) throws {
+    #if compiler(>=6.2)
+    let bluetooth: AVAudioSession.CategoryOptions = .allowBluetoothHFP
+    #else
+    let bluetooth: AVAudioSession.CategoryOptions = .allowBluetooth
+    #endif
+    var options: AVAudioSession.CategoryOptions = [bluetooth]
+    if speaker { options.insert(.defaultToSpeaker) }
+    if session.category != .playAndRecord || session.mode != .voiceChat ||
+       session.categoryOptions.contains(.defaultToSpeaker) != speaker || !session.categoryOptions.contains(bluetooth) {
+      try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+    }
+  }
+
+  func prepareTrack(on engine: AgoraRtcEngineKit) -> Int32 {
+    engine.setAudioSessionOperationRestriction(.all)
+    let audio = engine.enableAudio()
+    guard audio == 0 else { return audio }
+    let disabled = engine.enableLocalAudio(false)
+    guard disabled == 0 else { return disabled }
+    let settings = AgoraAudioTrackConfig()
+    settings.enableLocalPlayback = false
+    // Direct external tracks need explicit echo cancellation and noise suppression.
+    settings.enableAudioProcessing = true
+    let identifier = engine.createCustomAudioTrack(.direct, config: settings)
+    guard identifier >= 0 else { return identifier }
+    track = Int(identifier)
+    return 0
+  }
+
+  func joined(_ current: SessionGate.Ticket, engine: AgoraRtcEngineKit, muted: Bool) {
+    guard current == ticket, let track else { return }
+    mutex.lock()
+    defer { mutex.unlock() }
+    guard !publication.joined else { return }
+    destination = { [weak engine] pointer, size, frequency in
+      engine?.pushExternalAudioFrameRawData(pointer, samples: size, sampleRate: frequency,
+        channels: 1, trackId: track, timestamp: 0) ?? -1
+    }
+    publication.admit(current, muted: muted, now: mach_absolute_time())
+  }
+
+  func block(_ blocked: Bool) {
+    mutex.lock()
+    publication.setBlocked(blocked, now: mach_absolute_time())
+    mutex.unlock()
+  }
+
+  func pause() {
+    block(true)
+    input?.pause()
+  }
+
+  func resetInput() {
+    block(true)
+    removeInput()
+  }
+
+  func stop() {
+    mutex.lock()
+    publication.close()
+    destination = nil
+    onFailure = nil
+    mutex.unlock()
+    removeInput()
+  }
+
+  private func removeInput() {
+    mutex.lock()
+    generation += 1
+    lastInput = nil
+    mutex.unlock()
+    if let graph = input {
+      graph.inputNode.removeTap(onBus: 0)
+      graph.stop()
+      input = nil
+    }
+  }
+
+  func releaseSession() -> Bool {
+    guard let original else { return true }
+    self.original = nil
+    // A system call or another component may already have taken the session.
+    guard session.category == .playAndRecord && session.mode == .voiceChat else { return true }
+    do {
+      try session.setActive(false, options: .notifyOthersOnDeactivation)
+      try session.setCategory(original.0, mode: original.1, options: original.2)
+      return true
+    } catch { return false }
+  }
+
+  private func consume(_ pcm: AVAudioPCMBuffer, stamp: AVAudioTime, frequency: Int, revision: Int) {
+    // Do not block the audio thread on a route change or hangup.
+    guard mutex.try() else { return }
+    defer { mutex.unlock() }
+    guard generation == revision else { return }
+    lastInput = ProcessInfo.processInfo.systemUptime
+    guard stamp.isHostTimeValid, publication.permits(stamp.hostTime),
+          let send = destination, let inputChannel = pcm.floatChannelData?.pointee else { return }
+    // Convert live mono Float32 to signed 16-bit PCM in synchronous 10 ms
+    // blocks. No dispatch to a queue, no cross-callback storage of samples.
+    let blockSize = frequency / 100
+    withUnsafeTemporaryAllocation(of: Int16.self, capacity: blockSize) { samples in
+      withUnsafeTemporaryAllocation(of: Float.self, capacity: blockSize) { scaled in
+        guard let values = samples.baseAddress, let scratch = scaled.baseAddress else { return }
+        var gain: Float = 32767
+        var index = 0
+        while index < Int(pcm.frameLength) {
+          let length = min(blockSize, Int(pcm.frameLength) - index)
+          vDSP_vsmul(inputChannel + index, 1, &gain, scratch, 1, vDSP_Length(length))
+          vDSP_vfix16(scratch, 1, values, 1, vDSP_Length(length))
+          if send(UnsafeMutableRawPointer(values), length, frequency) == 0 {
+            failureCount = 0
+          } else {
+            failureCount += 1
+            if failureCount == 50 {
+              DispatchQueue.main.async { [weak self] in self?.onFailure?() }
+            }
+          }
+          index += length
+        }
+      }
+    }
+  }
+}
+#endif

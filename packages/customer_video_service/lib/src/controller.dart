@@ -15,6 +15,7 @@ class VideoServiceController extends SessionNotifier
       this.allowProbe = false,
       bool mediaOnlyPreview = false,
       this.lifecycleSource = CallLifecycleSource.flutter,
+      bool keepAudioInBackground = false,
       this.mediaOptions = const CallMediaOptions(),
       RtcTransport? transport,
       Duration joinTimeout = const Duration(seconds: 45),
@@ -25,6 +26,7 @@ class VideoServiceController extends SessionNotifier
             credentialsTimeout: credentialsTimeout,
             mediaOptions: mediaOptions,
             mediaOnlyPreview: mediaOnlyPreview,
+            keepAudioInBackground: keepAudioInBackground,
             nativeHost: lifecycleSource == CallLifecycleSource.nativeHost) {
     if (joinTimeout <= Duration.zero || credentialsTimeout <= Duration.zero) {
       _manager.dispose();
@@ -73,6 +75,7 @@ class VideoServiceController extends SessionNotifier
             remoteUid: _manager.remoteUid,
             remoteVideo: _manager.remoteVideo,
             controlsReady: _manager.controlsReady,
+            backgroundAudioActive: _manager.backgroundAudioActive,
             localWeak: _manager.localWeak,
             remoteWeak: _manager.remoteWeak,
             quality: _manager.quality,
@@ -207,6 +210,15 @@ class VideoServiceController extends SessionNotifier
   void presentWaiting({required String sessionId, bool loadingOnly = false}) {
     _checkOpen();
     _manager.presentWaiting(sessionId, loadingOnly);
+  }
+
+  /// Allow this native-host session to retain waiting audio. Call only after
+  /// confirming the business leg, media permission and visible waiting UI.
+  /// This may start local microphone capture. No channel is joined here.
+  /// A true result permits preparation, not proof of background capability.
+  bool prepareWaitingAudio({required String sessionId}) {
+    _checkOpen();
+    return _manager.prepareWaitingAudio(sessionId);
   }
 
   /// Admit only the currently waiting call. Repeated admission shares its result.

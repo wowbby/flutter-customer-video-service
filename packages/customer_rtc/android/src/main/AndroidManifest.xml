@@ -5,7 +5,16 @@
   <uses-permission android:name="android.permission.READ_PHONE_STATE" />
   <uses-feature android:name="android.hardware.telephony" android:required="false" />
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
   <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-feature android:name="android.hardware.camera" android:required="false" />
+  <application>
+    <service android:name="dev.research.customer_rtc.CallAudioService"
+        android:exported="false"
+        android:stopWithTask="true"
+        android:foregroundServiceType="microphone|mediaPlayback" />
+  </application>
 </manifest>

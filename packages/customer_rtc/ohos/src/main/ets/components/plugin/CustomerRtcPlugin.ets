@@ -11,6 +11,8 @@ import { DEBUG } from '../../../../../BuildProfile';
 import { CallWindowBars } from './CallWindowBars';
 import { SystemCallMonitor } from './SystemCallMonitor';
 import { CleanupPolicy } from './CleanupPolicy';
+import { VoipAudioTask } from './VoipAudioTask';
+import { CallMicrophone } from './CallMicrophone';
 
 class RtcOperationError extends Error {
   readonly sdkCode: number;
@@ -58,6 +60,14 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   };
   private captureInterrupted: boolean = false;
   private userMuted: boolean = false;
+  private userCamera: boolean = true;
+  private previewStopped: boolean = false;
+  private voiceTask?: VoipAudioTask;
+  private microphone?: CallMicrophone;
+  private deferredVideo: boolean = false;
+  private restoringCapture: boolean = false;
+  private retiredWaitingId: string = '';
+  private pendingAudioVisibility: string = '';
   private userSpeaker: boolean = true;
   private host: CustomerRtcHost = CustomerRtcHost.shared;
   private cleanup: Promise<string> | null = null;
@@ -104,7 +114,9 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     this.callBars.show();
     this.context = null;
     // Permission results belong to the detached Ability. Established engines survive host handoff.
-    if (this.pending !== null && this.engine === null) { this.stopSession().catch(() => {}); }
+    if ((this.pending !== null || this.microphone) && this.engine === null) {
+      this.stopSession().catch(() => {});
+    }
   }
   onDetachedFromEngine(binding: FlutterPluginBinding): void {
     this.channel?.setMethodCallHandler(null);
@@ -124,6 +136,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     this.sink = events;
     if (this.pendingPhoneEnd) { this.sendPhoneEnd(this.pendingPhoneEnd); }
     this.host.replayBackground();
+    if (this.session && this.pendingAudioVisibility) { this.audioVisibility(this.session, this.pendingAudioVisibility); }
   }
   onCancel(args: Any): void { this.sink = null; }
   emit(event: Map<string, Object>): void { this.sink?.success(event); }
@@ -169,6 +182,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         }
       },
       onLocalAudioStateChanged: (state, reason) => {
+        if (this.microphone) { return; } // The SDK's own microphone is intentionally disabled.
         if (this.current(id, generation)) {
           this.captureInterrupted = reason === Constants.LocalAudioStreamReason.INTERRUPTED ||
             reason === Constants.LocalAudioStreamReason.DEVICE_BUSY;
@@ -190,6 +204,16 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         }
       },
       onJoinChannelSuccess: (_channel: string, uid: number) => {
+        if (!this.current(id, generation)) { return; }
+        if (this.microphone) {
+          if (this.host.snapshot.sessionId !== id || !this.host.snapshot.accepted) {
+            this.captureFailed(id, generation);
+            return;
+          }
+          this.microphone.connected();
+          this.voiceTask?.connected();
+          this.reportMicrophone(id, generation);
+        }
         this.rtcEvent(id, generation, 'joined', new Map<string, Object>([['uid', uid]]));
       },
       onUserJoined: (uid: number) => {
@@ -197,7 +221,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           (this.expectedPeerUid !== 0 && uid !== this.expectedPeerUid)) { return; }
         try {
           this.check(this.engine.muteRemoteAudioStream(uid, false));
-          const video = this.engine.muteRemoteVideoStream(uid, false);
+          const video = this.deferredVideo ? 0 : this.engine.muteRemoteVideoStream(uid, false);
           if (video !== 0) {
             this.engine.muteRemoteAudioStream(uid, true);
             throw new RtcOperationError(video);
@@ -251,6 +275,150 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   }
   get activeSessionId(): string { return this.session ?? ''; }
   get establishedSessionId(): string { return this.engine && !this.pending ? this.activeSessionId : ''; }
+  private authorized(context: common.UIAbilityContext): boolean {
+    try {
+      const manager = abilityAccessCtrl.createAtManager();
+      const token = context.applicationInfo.accessTokenId;
+      return manager.checkAccessTokenSync(token, 'ohos.permission.MICROPHONE') === 0 &&
+        manager.checkAccessTokenSync(token, 'ohos.permission.CAMERA') === 0;
+    } catch (_) { return false; }
+  }
+  private prepareWaitingAudio(snapshot: HostSnapshot): void {
+    const id = snapshot.sessionId;
+    const context = this.context;
+    if (!snapshot.waitingAudio || snapshot.phase !== 'waiting' || snapshot.accepted || !id || !context ||
+        this.host.blocksJoin(id) || this.audioAppBackground || id === this.retiredWaitingId ||
+        this.session || this.cleanup || this.cleanupFailed || CustomerRtcPlugin.owner ||
+        CustomerRtcPlugin.releaseUnconfirmed || this.phoneEndedId === id || !this.authorized(context)) { return; }
+    this.watchPhone(id);
+    const state = this.phone.read();
+    if (state === 'active' || state === 'ringing' || this.phoneRang) { return; }
+    // Reserve the very same owner that will later create the SDK engine. No
+    // credentials, RTC engine or channel are needed to enter this state.
+    CustomerRtcPlugin.owner = this;
+    this.session = id;
+    const generation = ++this.generation;
+    this.userMuted = snapshot.muted;
+    this.userCamera = snapshot.cameraEnabled;
+    this.audioRestorePending = false;
+    this.captureInterrupted = false;
+    this.beginVoiceTask(id, true);
+    const mic = new CallMicrophone(() => this.current(id, generation) && this.context === context &&
+      !this.host.isBackground && !this.audioAppBackground && !this.phoneRang && this.authorized(context),
+      () => {
+        if (!this.current(id, generation)) { return; }
+        this.captureInterrupted = true;
+        this.audioRestorePending = true;
+        this.resumePhoneAudio();
+      }, () => this.captureFailed(id, generation));
+    this.microphone = mic;
+    mic.hold(this.userMuted);
+    mic.ready().then(running => {
+      if (!this.current(id, generation) || running || this.microphone !== mic) { return; }
+      // Foreground joins can still use SDK capture. A failed reservation
+      // must never authorize a background join.
+      this.host.audioTaskLost(id);
+    });
+  }
+  private reportMicrophone(id: string, generation: number): void {
+    if (this.engine && this.microphone?.running) {
+      this.rtcEvent(id, generation, 'mediaTrackState',
+        new Map<string, Object>([['track', 'localAudio'], ['state', Constants.LocalAudioStreamState.RECORDING], ['reason', 0]]));
+    }
+  }
+  private captureFailed(id: string, generation: number): void {
+    if (!this.current(id, generation)) { return; }
+    try {
+      this.emit(new Map<string, Object>([['type', 'error'], ['sessionId', id], ['code', 'sdkError'],
+        ['details', this.errorDetails('event', 'retryCall')]]));
+    } finally { this.stopSession().catch(() => {}); }
+  }
+  private prepareBackgroundAudio(snapshot: HostSnapshot): void {
+    const id = snapshot.sessionId;
+    if (!snapshot.backgroundAudio || !id || this.establishedSessionId !== id) { return; }
+    if (this.voiceTask) { this.voiceTask.connected(); return; }
+    if (!this.host.isBackground) { this.beginVoiceTask(id, false); }
+  }
+  private beginVoiceTask(id: string, dialing: boolean): void {
+    if (!this.context) { return; }
+    const generation = this.generation;
+    this.voiceTask = new VoipAudioTask(this.context, this.userMuted || this.phoneRang,
+      () => {
+        if (!this.current(id, generation)) { return; }
+        // The OS action may arrive while Flutter is suspended. Close the
+        // local microphone immediately, even when no listener is attached.
+        try { this.presentationAction(id, 'hangup'); }
+        finally { this.stopSession().catch(() => {}); }
+      }, () => {
+        if (this.current(id, generation)) { this.resumePhoneAudio(); }
+      }, () => {
+        if (this.current(id, generation)) { this.host.audioTaskLost(id); }
+      }, dialing);
+  }
+  private audioVisibility(id: string, type: string): void {
+    this.pendingAudioVisibility = type;
+    if (!this.sink) { return; }
+    try {
+      this.emit(new Map<string, Object>([['type', type], ['sessionId', id]]));
+      this.pendingAudioVisibility = '';
+    } catch (_) {} // Replay the latest visibility when the listener returns.
+  }
+  beginAudioBackground(id: string): boolean {
+    const engine = this.engine;
+    if (id !== this.session || !this.voiceTask?.available) { return false; }
+    if (!engine) {
+      if (!this.host.snapshot.waitingAudio || !this.microphone?.running) { return false; }
+      this.audioVisibility(id, 'hostAudioBackground');
+      return true;
+    }
+    if (id !== this.establishedSessionId) { return false; }
+    if (this.deferredVideo) {
+      this.audioVisibility(id, 'hostAudioBackground');
+      return true;
+    }
+    // Stop physical capture as well as preview. Local video muting alone
+    // would keep the camera occupied outside the application.
+    try { engine.stopPreview(); } catch (_) {}
+    this.previewStopped = true;
+    try {
+      this.check(engine.enableLocalVideo(false));
+    } catch (_) { return false; }
+    this.audioVisibility(id, 'hostAudioBackground');
+    return true;
+  }
+  endAudioBackground(id: string): void {
+    if (id !== this.session || this.host.isBackground) { return; }
+    this.audioVisibility(id, 'hostAudioForeground');
+    if (this.microphone && !this.microphone.running) { this.audioRestorePending = true; }
+    if (!this.engine) { return; }
+    if (this.userCamera) {
+      try {
+        this.enableCamera(this.engine, true);
+      } catch (_) {
+        this.rtcEvent(id, this.generation, 'mediaTrackState', new Map<string, Object>(
+          [['track', 'localVideo'], ['state', Constants.LocalVideoStreamState.FAILED],
+            ['reason', Constants.LocalVideoStreamReason.FAILURE]]));
+      }
+    }
+    this.bindVideos();
+  }
+  private enableCamera(engine: RtcEngine, enabled: boolean): void {
+    if (this.deferredVideo) {
+      if (!enabled) { return; }
+      this.check(engine.enableVideo());
+      const publish = new ChannelMediaOptions();
+      publish.publishCameraTrack = true;
+      this.check(engine.updateChannelMediaOptions(publish));
+      if (this.remoteUid) { this.check(engine.muteRemoteVideoStream(this.remoteUid, false)); }
+      this.deferredVideo = false;
+      this.bindVideos();
+    }
+    this.check(engine.enableLocalVideo(enabled));
+    if (enabled && this.previewStopped) {
+      this.check(engine.startPreview());
+      this.previewStopped = false;
+    }
+  }
   stopForBackground(): void {
     if (this.session !== null) { this.stopSession('host_background').catch(() => {}); }
   }
@@ -301,9 +469,15 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       this.phoneEvent(id, state);
     }
   }
+  private canRestorePhoneAudio(id: string): boolean {
+    if (!this.audioAppBackground && !this.host.isBackground) { return true; }
+    // The dialer alone can hide a waiting window or an ordinary call. Only
+    // an explicitly retained session with a live grant may reopen its mic.
+    return this.host.keepsBackgroundAudio(id) && this.voiceTask?.granted === true;
+  }
   resumePhoneAudio(): void {
     const id = this.session;
-    if (!this.audioRestorePending || !id || this.audioAppBackground || this.host.isBackground) { return; }
+    if (!this.audioRestorePending || !id || !this.canRestorePhoneAudio(id)) { return; }
     const state = this.phone.read();
     if (state === 'active' || state === 'ringing') {
       if (state !== this.phone.state) {
@@ -316,20 +490,49 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   }
   private applyPhoneAudio(id: string, generation: number, ringing: boolean, retries: number): void {
     const engine = this.engine;
-    if (!engine || !this.current(id, generation) || this.phoneRang !== ringing) { return; }
+    if (!this.current(id, generation) || this.phoneRang !== ringing) { return; }
+    const mic = this.microphone;
+    if (!engine && !mic) { return; }
     if (!ringing) {
-      this.audioRestorePending = this.audioAppBackground || this.host.isBackground;
+      this.audioRestorePending = !this.canRestorePhoneAudio(id);
       if (this.audioRestorePending) { return; }
+      this.host.phoneReleasedAudio(id);
     }
+    if (mic) {
+      const muted = ringing || this.userMuted;
+      mic.hold(muted || !mic.running);
+      this.voiceTask?.updateMuted(muted);
+      if (!ringing && !mic.running && !this.restoringCapture) {
+        this.restoringCapture = true;
+        mic.resume().then(restored => {
+          if (!this.current(id, generation) || this.microphone !== mic) { return; }
+          this.restoringCapture = false;
+          if (this.phoneRang) { return; }
+          if (restored) {
+            this.captureInterrupted = false;
+            mic.hold(this.userMuted);
+            this.reportMicrophone(id, generation);
+          } else if (retries > 0) {
+            setTimeout(() => this.applyPhoneAudio(id, generation, false, retries - 1), 400);
+          } else if (this.host.isBackground) {
+            this.host.audioTaskLost(id);
+          } else if (this.engine) {
+            this.captureFailed(id, generation);
+          }
+        });
+      }
+    }
+    if (!engine) { return; }
     // Focus can return just after the phone's idle event. Never open capture
     // for a muted user, or override a connected headset during a route change.
     let retry = false;
     try {
-      if (!ringing && this.captureInterrupted && !this.userMuted) {
+      if (!mic && !ringing && this.captureInterrupted && !this.userMuted) {
         if (engine.enableLocalAudio(true) === 0) { this.captureInterrupted = false; }
         else { retry = true; }
       }
       if (engine.muteLocalAudioStream(ringing || this.userMuted) !== 0) { retry = true; }
+      else { this.voiceTask?.updateMuted(ringing || this.userMuted); }
     } catch (_) { retry = true; }
     try { if (engine.adjustPlaybackSignalVolume(ringing ? 0 : 100) !== 0) { retry = true; } }
     catch (_) { retry = true; }
@@ -431,14 +634,37 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     }
     if (call.method === 'updatePresentation') {
       const snapshot = new HostSnapshot(call);
+      if (snapshot.sessionId && snapshot.sessionId === this.retiredWaitingId && snapshot.waitingAudio) {
+        result.success(null); return;
+      }
+      if (this.microphone && (snapshot.sessionId !== this.session || !snapshot.retainAudio ||
+          ((this.pending || this.engine) && !snapshot.accepted))) {
+        this.stopSession().catch(() => {});
+      }
       if (!snapshot.sessionId && !this.session && this.host.snapshot.sessionId === this.phone.sessionId) {
         this.phone.stop();
       }
       this.host.update(snapshot);
+      this.prepareWaitingAudio(snapshot);
+      this.prepareBackgroundAudio(snapshot);
       result.success(null); return;
     }
     if (call.method === 'endSystemCallObservation') {
       const id = call.argument('sessionId') as string;
+      if (id && id === this.session && this.microphone && !this.engine) {
+        this.stopSession().then(() => result.success(null)).catch(() =>
+          result.error('cleanup_failed', 'Microphone cleanup failed.', this.errorDetails('leave', 'restartRequired')));
+        return;
+      }
+      if (id && id === this.cleanupSession && this.cleanup) {
+        this.cleanup.then(() => result.success(null)).catch(() =>
+          result.error('cleanup_failed', 'Microphone cleanup failed.', this.errorDetails('leave', 'restartRequired')));
+        return;
+      }
+      if (id && id === this.retiredWaitingId && this.cleanupFailed) {
+        result.error('cleanup_failed', 'Microphone cleanup failed.', this.errorDetails('leave', 'restartRequired'));
+        return;
+      }
       if (id && id === this.phone.sessionId && this.session !== id) { this.phone.stop(); }
       result.success(null); return;
     }
@@ -488,14 +714,22 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         case 'setMuted': {
           const muted = this.booleanArgument(call, 'muted');
           const held = this.phoneRang || this.audioRestorePending;
-          if (!muted && this.captureInterrupted && !held) { this.check(engine.enableLocalAudio(true)); }
+          if (!this.microphone && !muted && this.captureInterrupted && !held) { this.check(engine.enableLocalAudio(true)); }
           this.check(engine.muteLocalAudioStream(held || muted));
+          this.microphone?.hold(held || muted || !this.microphone.running);
           this.userMuted = muted;
+          this.voiceTask?.updateMuted(held || muted);
           break;
         }
-        case 'setCameraEnabled':
-          this.check(engine.enableLocalVideo(this.booleanArgument(call, 'enabled'))); break;
-        case 'switchCamera': this.check(engine.switchCamera()); break;
+        case 'setCameraEnabled': {
+          const enabled = this.booleanArgument(call, 'enabled');
+          if (!this.host.isBackground) { this.enableCamera(engine, enabled); }
+          this.userCamera = enabled;
+          break;
+        }
+        case 'switchCamera':
+          if (this.host.isBackground) { throw new Error('host_background'); }
+          this.check(engine.switchCamera()); break;
         case 'setSpeaker': {
           const speaker = this.booleanArgument(call, 'enabled');
           const held = this.phoneRang || this.audioRestorePending;
@@ -530,7 +764,10 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       return;
     }
     const id = call.argument('sessionId') as string;
-    if (id && this.host.blocksJoin(id)) {
+    const snapshot = this.host.snapshot;
+    const waiting = !!this.microphone && this.session === id && !this.engine && !this.pending;
+    const requested = call.argument('waitingAudio') === true;
+    if (id && (this.host.blocksJoin(id, waiting && requested) || this.retiredWaitingId === id)) {
       const state = this.phone.read();
       if (this.phoneEndedId === id || state === 'active' || state === 'ringing') {
         result.error('system_call_busy', 'A system phone call is in progress.', null);
@@ -539,8 +776,12 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       }
       return;
     }
-    if (this.session !== null || this.cleanup !== null || this.cleanupFailed || CustomerRtcPlugin.owner !== null) {
+    if (!waiting && (this.session !== null || this.cleanup !== null || this.cleanupFailed || CustomerRtcPlugin.owner !== null)) {
       result.error('busy', 'An active session or native cleanup is pending.', null); return;
+    }
+    if ((waiting || requested || (snapshot.sessionId === id && snapshot.waitingAudio)) &&
+        (!requested || snapshot.sessionId !== id || !snapshot.waitingAudio || !snapshot.accepted)) {
+      result.error('invalid_arguments', 'Audio handoff requires an accepted waiting session.', null); return;
     }
     const appId = call.argument('appId') as string;
     const room = call.argument('channel') as string;
@@ -572,30 +813,47 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     CustomerRtcPlugin.owner = this;
     this.expectedPeerUid = expected ?? 0;
     this.lastAudioRoute = '';
-    this.userMuted = false;
+    this.userMuted = waiting && snapshot.muted;
+    this.userCamera = !waiting || snapshot.cameraEnabled;
+    this.previewStopped = false;
+    this.deferredVideo = false;
     this.userSpeaker = true;
     this.phoneRang = false;
     this.captureInterrupted = false;
     this.audioRestorePending = false;
-    const generation = ++this.generation;
+    const generation = waiting ? this.generation : ++this.generation;
     this.pending = result;
     try {
-      const permissions: Permissions[] = ['ohos.permission.CAMERA', 'ohos.permission.MICROPHONE'];
-      const permission = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context, permissions);
+      let granted = false;
+      if (waiting && this.microphone) {
+        const mic = this.microphone;
+        if (!await mic.ready()) {
+          if (!this.current(id, generation)) { return; }
+          await mic.close();
+          if (!this.current(id, generation)) { return; }
+          this.microphone = undefined;
+        }
+        granted = this.authorized(context);
+      } else {
+        const permissions: Permissions[] = ['ohos.permission.CAMERA', 'ohos.permission.MICROPHONE'];
+        const permission = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(context, permissions);
+        granted = permission.authResults.length === 2 && permission.authResults.every((value) => value === 0);
+      }
       if (!this.current(id, generation)) { return; }
       const afterPermission = this.phone.read();
       if (afterPermission === 'ringing' || afterPermission === 'active') {
         await this.stopSession('system_call_busy');
         return;
       }
-      if (this.host.blocksJoin(id) || this.host.backgroundEpoch !== backgroundEpoch) {
+      const retained = waiting && !!this.microphone?.running && !!this.voiceTask?.available;
+      if (this.host.blocksJoin(id, retained) || (!retained && this.host.backgroundEpoch !== backgroundEpoch) ||
+          (waiting && this.host.isBackground && !retained)) {
         await this.stopSession('host_background');
         return;
       }
-      if (permission.authResults.length !== 2 || permission.authResults.some((value) => value !== 0)) {
-        this.phone.stop();
-        this.pending = null; this.session = null; ++this.generation; this.releaseLease(true);
-        result.error('permission_denied', 'Camera and microphone permissions are required.', null); return;
+      if (!granted) {
+        await this.stopSession('permission_denied');
+        return;
       }
       const config = new RtcEngineConfig();
       config.mContext = context;
@@ -617,14 +875,24 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         capture.followEncodeDimensionRatio = true;
         this.check(engine.setCameraCapturerConfiguration(capture));
       }
-      this.check(engine.enableVideo());
+      this.deferredVideo = this.host.isBackground || (waiting && this.audioAppBackground) || !this.userCamera;
+      if (!this.deferredVideo) { this.check(engine.enableVideo()); }
       this.check(engine.setDefaultAudioRoutetoSpeakerphone(true));
-      this.bindVideos();
-      this.check(engine.startPreview());
+      this.previewStopped = this.deferredVideo;
+      if (!this.deferredVideo) {
+        this.bindVideos();
+        this.check(engine.startPreview());
+      }
       const options = new ChannelMediaOptions();
       options.channelProfile = Constants.ChannelProfile.COMMUNICATION;
-      options.publishCameraTrack = true; options.publishMicrophoneTrack = true;
+      options.publishCameraTrack = !this.deferredVideo; options.publishMicrophoneTrack = true;
       options.autoSubscribeAudio = false; options.autoSubscribeVideo = false;
+      if (this.microphone) {
+        this.check(engine.enableAudio());
+        this.microphone.hold(this.userMuted);
+        this.microphone.attach(engine, options);
+        this.check(engine.enableLocalAudio(false));
+      }
       this.check(engine.joinChannelWithOptions(token, room, uid, options));
       if (!this.current(id, generation)) { return; }
       this.pending = null;
@@ -647,20 +915,27 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     if (id === this.phone.sessionId) { this.phone.stop(); }
     ++this.generation;
     this.session = null;
+    this.pendingAudioVisibility = '';
     this.audioRestorePending = false;
     this.pending?.error(pendingCode, 'Join was cancelled.', null);
     this.pending = null;
     const engine = this.engine;
     this.engine = null;
+    const mic = this.microphone;
+    this.microphone = undefined;
+    this.restoringCapture = false;
+    if (id && mic) { this.retiredWaitingId = id; }
     const remoteUid = this.remoteUid;
     this.remoteUid = 0;
-    if (!engine) {
+    if (!engine && !mic && !this.voiceTask) {
       this.releaseLease(true);
       if (id !== null) { this.lastReleasedId = id; this.lastReleaseStatus = 'released'; }
       return 'released';
     }
     this.cleanupSession = id;
-    const cleanup = this.destroyEngine(engine, remoteUid);
+    const voiceTask = this.voiceTask;
+    this.voiceTask = undefined;
+    const cleanup = this.destroyEngine(engine, remoteUid, voiceTask, mic);
     this.cleanup = cleanup;
     try {
       const status = await cleanup;
@@ -677,7 +952,21 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       this.cleanupSession = null;
     }
   }
-  private async destroyEngine(engine: RtcEngine, remoteUid: number): Promise<string> {
+  private async destroyEngine(engine: RtcEngine | null, remoteUid: number, voiceTask?: VoipAudioTask,
+    mic?: CallMicrophone): Promise<string> {
+    const input = mic?.close().then(() => true, () => false);
+    const release = voiceTask?.close();
+    let status = 'released';
+    let released = true;
+    try {
+      if (engine) { status = await this.releaseEngine(engine, remoteUid, mic); }
+    } finally {
+      if (release) { released = await release; }
+      if (input && !await input) { throw new Error('microphone_release_failed'); }
+    }
+    return released ? status : 'releasedWithWarnings';
+  }
+  private async releaseEngine(engine: RtcEngine, remoteUid: number, mic?: CallMicrophone): Promise<string> {
     const policy = new CleanupPolicy();
     // Intermediate failures are warnings once async destruction has fulfilled.
     policy.stop(() => engine.stopPreview());
@@ -691,6 +980,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       });
     }
     policy.stop(() => engine.leaveChannel());
+    if (mic) { policy.stop(() => mic.detach(engine)); }
     return policy.destroy(() => RtcEngine.destroy());
   }
   addVideo(view: CustomerVideoView): void { this.videos.set(view.id, view); }
@@ -718,7 +1008,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   private bindVideo(view: CustomerVideoView): void { this.bindRole(view.role); }
   private bindRole(role: string): Error | undefined {
     const engine = this.engine, id = this.session;
-    if (!engine || !id || (role === 'remote' && this.remoteUid === 0)) { return undefined; }
+    if (!engine || !id || this.deferredVideo || (role === 'remote' && this.remoteUid === 0)) { return undefined; }
     let renderId = this.host.renderId(role, id);
     if (!renderId) {
       this.videos.forEach((view) => {

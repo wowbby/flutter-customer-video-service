@@ -22,6 +22,10 @@ export class HostSnapshot {
   admissionPending: boolean = false;
   admissionLoading: boolean = false;
   probe: boolean = false;
+  backgroundAudio: boolean = false;
+  waitingAudio: boolean = false;
+  accepted: boolean = false;
+  get retainAudio(): boolean { return this.waitingAudio || this.backgroundAudio; }
   primaryVideo: string = 'remote';
   localAvatarPath: string = '';
   canSwapVideo: boolean = false;
@@ -113,6 +117,10 @@ export class HostSnapshot {
     this.admissionPending = call.argument('admissionPending') === true;
     this.admissionLoading = call.argument('admissionLoading') === true;
     this.probe = call.argument('probe') === true;
+    this.backgroundAudio = !this.probe && this.phase !== 'ending' && call.argument('backgroundAudio') === true;
+    this.waitingAudio = !this.probe && !this.admissionPending && !this.admissionLoading &&
+      this.phase !== 'ending' && call.argument('waitingAudio') === true;
+    this.accepted = call.argument('businessState') === 'accepted';
     this.primaryVideo = call.argument('primaryVideo') === 'local' ? 'local' : 'remote';
     const path = call.argument('localAvatarPath') as string | null;
     this.localAvatarPath = typeof path === 'string' && path.startsWith('/') ? path : '';
@@ -153,6 +161,8 @@ export interface HostDelegate {
   readonly establishedSessionId: string;
   protectsPhoneBackground(sessionId: string): boolean;
   resumePhoneAudio(): void;
+  beginAudioBackground(sessionId: string): boolean;
+  endAudioBackground(sessionId: string): void;
   stopForBackground(): void;
   didBackground(sessionId: string): boolean;
   handoff(role: string, renderId: string): void;
@@ -167,6 +177,7 @@ export class CustomerRtcHost {
   private appBackground: boolean = false;
   private backgroundTransitions: number = 0;
   private phoneBackgroundId: string = '';
+  private audioBackgroundId: string = '';
   private checkingBackgroundId: string = '';
   private backgroundTimer?: number;
   private interruptedSessions: Set<string> = new Set();
@@ -193,6 +204,7 @@ export class CustomerRtcHost {
     if (this.delegate !== delegate) { return; }
     this.clearBackgroundCheck();
     this.phoneBackgroundId = '';
+    this.audioBackgroundId = '';
     this.delegate = null;
     this.pendingBackground.clear();
     this.update(new HostSnapshot());
@@ -210,7 +222,8 @@ export class CustomerRtcHost {
     // page underneath still owns the system bars and back navigation.
     this.setFullscreen(!!snapshot.sessionId && !snapshot.admissionPending && snapshot.mode === 'full');
     this.observer?.(snapshot);
-    if (this.appBackground && snapshot.sessionId && this.phoneBackgroundId !== snapshot.sessionId &&
+    if (this.appBackground && snapshot.sessionId && this.audioBackgroundId !== snapshot.sessionId &&
+        this.phoneBackgroundId !== snapshot.sessionId &&
         this.checkingBackgroundId !== snapshot.sessionId) {
       this.interrupt(snapshot.sessionId);
     }
@@ -262,9 +275,14 @@ export class CustomerRtcHost {
     return true;
   }
   get isBackground(): boolean { return this.appBackground; }
+  keepsBackgroundAudio(id: string): boolean {
+    return this.appBackground && id !== '' && id === this.audioBackgroundId &&
+      this.snapshot.sessionId === id && this.snapshot.retainAudio;
+  }
   get backgroundEpoch(): number { return this.backgroundTransitions; }
-  blocksJoin(id: string): boolean {
-    return this.appBackground || this.interruptedSessions.has(id);
+  blocksJoin(id: string, waiting: boolean = false): boolean {
+    return this.interruptedSessions.has(id) ||
+      (this.appBackground && !(waiting && this.keepsBackgroundAudio(id) && this.snapshot.waitingAudio));
   }
   replayBackground(): void {
     const delegate = this.delegate;
@@ -291,6 +309,11 @@ export class CustomerRtcHost {
       this.clearBackgroundCheck();
     }
   }
+  phoneReleasedAudio(id: string): void {
+    // After a declined call has handed audio back to an active VoIP task,
+    // subsequent revocation of that task must take the normal terminal path.
+    if (this.keepsBackgroundAudio(id) && id === this.phoneBackgroundId) { this.phoneBackgroundId = ''; }
+  }
   private finishBackgroundCheck(id: string): void {
     if (id !== this.checkingBackgroundId) { return; }
     this.clearBackgroundCheck();
@@ -304,8 +327,19 @@ export class CustomerRtcHost {
     if (this.checkingBackgroundId) { this.finishBackgroundCheck(this.checkingBackgroundId); }
     this.appBackground = false;
     this.phoneBackgroundId = '';
+    const id = this.audioBackgroundId;
+    this.audioBackgroundId = '';
+    if (id && id === this.delegate?.activeSessionId && id === this.snapshot.sessionId &&
+        this.snapshot.retainAudio) {
+      this.delegate.endAudioBackground(id);
+    }
     this.observer?.(this.snapshot);
     this.delegate?.resumePhoneAudio();
+  }
+  audioTaskLost(id: string): void {
+    if (!this.appBackground || !id || id !== this.audioBackgroundId ||
+        id !== this.delegate?.activeSessionId || id === this.phoneBackgroundId) { return; }
+    this.stopForBackground();
   }
   background(): void {
     if (this.appBackground) { return; }
@@ -315,9 +349,17 @@ export class CustomerRtcHost {
     this.weakNoticeUntil = 0;
     this.observer?.(this.snapshot);
     const id = this.delegate?.activeSessionId || this.snapshot.sessionId;
-    if (id && this.delegate?.protectsPhoneBackground(id)) {
-      this.phoneBackgroundId = id;
-    } else if (id && (this.delegate?.establishedSessionId === id ||
+    const phone = id && this.delegate?.protectsPhoneBackground(id);
+    if (phone) { this.phoneBackgroundId = id; }
+    if (id && id === this.snapshot.sessionId && this.snapshot.retainAudio &&
+        id === this.delegate?.activeSessionId && this.delegate.beginAudioBackground(id)) {
+      this.audioBackgroundId = id;
+      // The process lifecycle and phone idle callbacks may precede this one.
+      this.delegate.resumePhoneAudio();
+      return;
+    }
+    if (phone) { return; }
+    if (id && (this.delegate?.establishedSessionId === id ||
         (this.snapshot.sessionId === id && !this.snapshot.probe && this.snapshot.phase === 'waiting'))) {
       // A queued call already owns its waiting window before an RTC engine exists.
       // The dialer can hide that window, or an established call, before TelephonyKit reports ringing.
@@ -332,6 +374,7 @@ export class CustomerRtcHost {
     this.stopForBackground();
   }
   private stopForBackground(): void {
+    this.audioBackgroundId = '';
     try {
       this.interrupt(this.snapshot.sessionId);
       this.interrupt(this.delegate?.activeSessionId ?? '');

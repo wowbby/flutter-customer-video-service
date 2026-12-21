@@ -55,6 +55,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
     private var phonePermissionRequest: Int? = null
     private val phonePermissionWaiters = mutableListOf<Pair<String, () -> Unit>>()
     private var preflightId: String? = null
+    private var waitingAudio: CallAudio? = null
+    private val currentAudio: CallAudio? get() = session?.audio ?: waitingAudio
     private var preflightState = PhoneCallState.UNKNOWN
     private var preflightRingDismissedAt = -1L
     private val pendingPhoneEnds = linkedSetOf<String>()
@@ -84,6 +86,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         target != null
     }, { id ->
         if (session?.id == id) leave(id, null, background = true)
+        releaseWaiting(id)
     })
     private fun visiblePresentation(): Map<*, *> =
         if (visibility.isInterrupted(presentation["sessionId"] as? String) && presentation["phase"] != "ending")
@@ -92,12 +95,19 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
     private var boundRemote: View? = null
     private var boundUid: Int? = null
     private val videos = linkedSetOf<NativeVideoView>()
+    private class CallAudio(val id: String, waiting: Boolean = false) {
+        val mode = BackgroundCall(id, waiting)
+        var lease: CallAudioService.Lease? = null
+        var pendingEvent: String? = null
+    }
     private data class Session(val id: String, val ticket: Any, val appId: String,
         val channel: String, var token: String, val uid: Int, var result: MethodChannel.Result?,
-        val peer: PeerSubscription, val facing: String?, val quality: String?, val hostEpoch: Long, var requestCode: Int = 0, var ownsProcessEngine: Boolean = false) {
+        val peer: PeerSubscription, val facing: String?, val quality: String?, val hostEpoch: Long,
+        val audio: CallAudio, var requestCode: Int = 0, var ownsProcessEngine: Boolean = false) {
         var phoneState = PhoneCallState.UNKNOWN
         var lastDismissedRingAt = -1L
         val phoneAudio = PhoneAudioSettings()
+        val backgroundCall: BackgroundCall get() = audio.mode
         var captureRecoveryGeneration = 0
         var audioRestoreDeferred = false
         var route: String? = null
@@ -123,6 +133,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         }
         pendingPhoneEnds.clear()
         visibility.replay()
+        currentAudio?.let { audio -> audio.pendingEvent?.let { emitAudioMode(audio, it) } }
     }
     override fun onCancel(arguments: Any?) { sink = null }
     internal fun emit(event: Map<String, Any>) { sink?.success(event) }
@@ -167,7 +178,14 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                     result.success(null)
                 }
                 "updatePresentation" -> {
-                    presentation = call.arguments as? Map<*, *> ?: throw IllegalArgumentException()
+                    val snapshot = call.arguments as? Map<*, *> ?: throw IllegalArgumentException()
+                    val owner = session?.id ?: preflightId
+                    if (owner != null && snapshot["sessionId"] != owner) {
+                        result.success(null)
+                        return
+                    }
+                    presentation = snapshot
+                    updateCallAudio()
                     presentationReceivedAtMs = SystemClock.elapsedRealtime()
                     visibility.updatePresentation(presentation["sessionId"] as? String)
                     updateSystemBars()
@@ -188,8 +206,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                         "setMuted" -> s.phoneAudio.setMuted(bool(call, "muted"),
                             s.phoneState == PhoneCallState.RINGING || s.audioRestoreDeferred,
                             { rtc.enableLocalAudio(true) }, rtc::muteLocalAudioStream)
-                        "setCameraEnabled" -> rtc.enableLocalVideo(bool(call, "enabled"))
-                        "switchCamera" -> rtc.switchCamera()
+                        "setCameraEnabled" -> setCamera(s, rtc, bool(call, "enabled"))
+                        "switchCamera" -> if (hostStopped) throw IllegalStateException() else rtc.switchCamera()
                         "setVideoQuality" -> rtc.setVideoEncoderConfiguration(encoder(string(call, "quality")))
                         "setSpeaker" -> s.phoneAudio.setSpeaker(bool(call, "enabled"),
                             s.phoneState == PhoneCallState.RINGING, rtc::setEnableSpeakerphone)
@@ -231,19 +249,42 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             result.error("system_call_busy", "A system phone call is in progress", null)
             return
         }
-        (if (hostStopped) "host_background" else visibility.joinBlockReason(id))?.let {
+        val reserved = waitingAudio
+        val requested = call.argument<Boolean>("waitingAudio") == true
+        if (reserved != null && !reserved.mode.canAnswer(presentation, requested, hostStopped,
+                reserved.lease?.running == true, hasGrantedMedia())) {
+            result.error(if (hostStopped) "host_background" else "cancelled", "Waiting call is no longer eligible", null)
+            return
+        }
+        if ((requested || presentation["waitingAudio"] == true) &&
+            (!requested || presentation["waitingAudio"] != true ||
+                presentation["sessionId"] != id || presentation["businessState"] != "accepted" ||
+                presentation["phase"] != "joining" || preflightId != id)) {
+            result.error("cancelled", "Waiting call has not been answered", null)
+            return
+        }
+        (if (hostStopped && reserved == null) "host_background" else visibility.joinBlockReason(id))?.let {
             result.error(it, "Call is no longer active in the foreground", null)
             return
         }
         val activity = activityBinding?.activity
-        if (activity == null) { result.error("no_activity", "Activity unavailable", null); return }
+        if (activity == null && reserved == null) { result.error("no_activity", "Activity unavailable", null); return }
         if (permissionSession != null) { result.error("busy", "Permission request still pending", null); return }
         val ticket = gate.begin(id)
         if (ticket == null) { result.error("busy", "Another call or cleanup is active", null); return }
         if (lastReleasedId == id) lastReleasedId = null
-        val s = Session(id, ticket, appId, channelName, token, uid.toInt(), result, PeerSubscription(expected?.toInt()), facing, quality, visibility.epoch)
+        val s = Session(id, ticket, appId, channelName, token, uid.toInt(), result, PeerSubscription(expected?.toInt()),
+            facing, quality, visibility.epoch, reserved ?: CallAudio(id))
+        // Hand the exact foreground service and background state to RTC. No second
+        // service, permission dialog or visible Activity is needed for an answered wait.
+        waitingAudio = null
         session = s
         endPreflight(id)
+        if (reserved != null) {
+            phone.observe { state -> onPhoneState(s, state) }
+            start(s)
+            return
+        }
         withPhonePermission(id) {
             if (!gate.isCurrent(ticket)) return@withPhonePermission
             phone.observe { state -> onPhoneState(s, state) }
@@ -288,12 +329,14 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             preflightRingDismissedAt = SystemClock.elapsedRealtime()
         }
         preflightState = changed
+        if (changed == PhoneCallState.ACTIVE) releaseWaiting(id)
         if (changed == PhoneCallState.ACTIVE && sink == null) pendingPhoneEnds.add(id)
         emit(mapOf("type" to "systemCallState", "sessionId" to id, "state" to changed.wire))
     }
 
     private fun endPreflight(id: String) {
         if (preflightId != id) return
+        releaseWaiting(id)
         preflightId = null
         preflightRingDismissedAt = -1L
         if (phoneBackgroundId == id) phoneBackgroundId = null
@@ -391,9 +434,57 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         return VideoEncoderConfiguration(size, VideoEncoderConfiguration.FRAME_RATE.FRAME_RATE_FPS_15,
             VideoEncoderConfiguration.STANDARD_BITRATE, VideoEncoderConfiguration.ORIENTATION_MODE.ORIENTATION_MODE_ADAPTIVE)
     }
+    private fun configureVideo(s: Session, rtc: RtcEngine) {
+        s.facing?.let {
+            val direction = if (it == "rear") CameraCapturerConfiguration.CAMERA_DIRECTION.CAMERA_REAR
+                else CameraCapturerConfiguration.CAMERA_DIRECTION.CAMERA_FRONT
+            checked(rtc.setCameraCapturerConfiguration(CameraCapturerConfiguration(direction)))
+        }
+        checked(rtc.enableVideo())
+        s.quality?.let { checked(rtc.setVideoEncoderConfiguration(encoder(it))) }
+    }
+
+    private fun setCamera(s: Session, rtc: RtcEngine, enabled: Boolean): Int {
+        val status = s.backgroundCall.setCamera(enabled) {
+            if (it && hostStopped) throw IllegalStateException()
+            rtc.enableLocalVideo(it)
+        }
+        if (status == 0 && enabled && s.backgroundCall.videoDeferred && !hostStopped) {
+            bindVideos(force = true)?.let { throw it }
+        }
+        return status
+    }
+
+    private fun activateDeferredVideo(s: Session, rtc: RtcEngine): Boolean =
+        s.backgroundCall.activateVideo {
+            if (hostStopped || !gate.isCurrent(s.ticket) || !s.backgroundCall.eligible(presentation) ||
+                !hasGrantedMedia() || phone.read().busy) return@activateVideo -1
+            try {
+                configureVideo(s, rtc)
+                checked(rtc.enableLocalVideo(true))
+                checked(rtc.updateChannelMediaOptions(ChannelMediaOptions().apply {
+                    // Do not change mute state, mic publication or the selected peer.
+                    publishCameraTrack = true
+                    autoSubscribeVideo = false
+                }))
+                s.remote?.let { checked(rtc.muteRemoteVideoStream(it, false)) }
+                0
+            } catch (_: Exception) {
+                try { rtc.enableLocalVideo(false) } catch (_: RuntimeException) {}
+                -1
+            }
+        }
+
     private fun start(s: Session) {
         if (!gate.isCurrent(s.ticket)) return
         if (rejectBusyPhone(s)) return
+        if (hostStopped && !s.backgroundCall.canAnswer(presentation, requested = true, background = true,
+                serviceActive = s.audio.lease?.running == true, granted = hasGrantedMedia())) {
+            s.result?.error("host_background", "Cannot start media in the background", null)
+            s.result = null
+            leave(s.id, null, background = true)
+            return
+        }
         visibility.joinBlockReason(s.id, s.hostEpoch)?.let {
             s.result?.error(it, "Call is no longer active in the foreground", null)
             s.result = null
@@ -429,22 +520,16 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                 ?: throw IllegalStateException("RTC engine creation failed")
             engine = rtc
             if (rejectBusyPhone(s)) return
-            s.facing?.let {
-                val direction = if (it == "rear") CameraCapturerConfiguration.CAMERA_DIRECTION.CAMERA_REAR
-                    else CameraCapturerConfiguration.CAMERA_DIRECTION.CAMERA_FRONT
-                checked(rtc.setCameraCapturerConfiguration(CameraCapturerConfiguration(direction)))
-            }
-            checked(rtc.enableVideo())
-            s.quality?.let { checked(rtc.setVideoEncoderConfiguration(encoder(it))) }
+            if (hostStopped) s.backgroundCall.deferVideo() else configureVideo(s, rtc)
             checked(rtc.enableAudio())
             checked(rtc.setDefaultAudioRoutetoSpeakerphone(true))
             bindVideos()
             if (rejectBusyPhone(s)) return
-            checked(rtc.startPreview())
+            if (!s.backgroundCall.videoDeferred) checked(rtc.startPreview())
             val options = ChannelMediaOptions().apply {
                 channelProfile = Constants.CHANNEL_PROFILE_COMMUNICATION
                 clientRoleType = Constants.CLIENT_ROLE_BROADCASTER
-                publishCameraTrack = true
+                publishCameraTrack = !s.backgroundCall.videoDeferred
                 publishMicrophoneTrack = true
                 autoSubscribeVideo = false
                 autoSubscribeAudio = false
@@ -499,12 +584,17 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             }
         }
         override fun onJoinChannelSuccess(channel: String?, uid: Int, elapsed: Int) = callback(s) {
+            s.backgroundCall.joined = true
+            prepareCallAudio(s.audio)
+            if (!hostStopped && s.backgroundCall.videoDeferred) bindVideos(force = true)
             emit(s, "joined", mapOf("uid" to unsigned(uid)))
         }
         override fun onUserJoined(uid: Int, elapsed: Int) = callback(s) {
             val rtc = engine ?: return@callback
             val code = try {
-                s.peer.join(uid, rtc::muteRemoteAudioStream, rtc::muteRemoteVideoStream) ?: return@callback
+                s.peer.join(uid, rtc::muteRemoteAudioStream) { remote, muted ->
+                    if (s.backgroundCall.videoDeferred) 0 else rtc.muteRemoteVideoStream(remote, muted)
+                } ?: return@callback
             } catch (_: RuntimeException) {
                 null
             }
@@ -581,6 +671,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         phoneBackgroundId = null
         clearBackgroundCheck()
         session = null // Invalidate before native teardown or callbacks.
+        s.audio.lease?.release()
+        s.audio.lease = null
         finishPhoneWaiters(id)
         if (permissionSession === s) permissionSession = null
         s.token = ""
@@ -673,12 +765,77 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             if (s.id == coveredSession) s.lastDismissedRingAt = -1L
             onPhoneState(s, phone.read())
         }
+        currentAudio?.let { audio ->
+            // Retry a failed start on a new foreground transition, not on every snapshot.
+            if (audio.lease?.current == false) audio.lease = null
+            prepareCallAudio(audio)
+            if (audio.mode.paused) {
+                clearBackgroundCheck()
+                val retained = audio.mode.audioOnly
+                audio.mode.foreground()
+                if (audio.mode.eligible(presentation)) {
+                    if (engine != null) bindVideos(force = true)
+                    if (retained) emitAudioMode(audio, "hostAudioForeground")
+                }
+            }
+        }
         resumeDeferredPhoneAudio()
+    }
+
+    private fun hasGrantedMedia() = Build.VERSION.SDK_INT < 23 ||
+        (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+            context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+
+    private fun releaseWaiting(id: String) {
+        val audio = waitingAudio?.takeIf { it.id == id } ?: return
+        waitingAudio = null
+        audio.lease?.release()
+        clearBackgroundCheck()
+    }
+
+    private fun updateCallAudio() {
+        waitingAudio?.let { if (!it.mode.eligible(presentation)) releaseWaiting(it.id) }
+        val id = preflightId
+        if (currentAudio == null && id != null && preflightState != PhoneCallState.ACTIVE &&
+            !visibility.isInterrupted(id) &&
+            BackgroundCall.canReserve(id, presentation, !hostStopped, hasGrantedMedia())) {
+            waitingAudio = CallAudio(id, waiting = true)
+        }
+        currentAudio?.let(::prepareCallAudio)
+    }
+
+    private fun prepareCallAudio(audio: CallAudio) {
+        if (!audio.mode.eligible(presentation)) return
+        if (audio.mode.joined) audio.lease?.connected()
+        if (hostStopped || audio.lease != null || !hasGrantedMedia()) return
+        audio.lease = CallAudioService.request(context, waiting = !audio.mode.joined, ready = {
+            // A ring can cancel the delayed background check during service
+            // startup. A missed call must still recover on the lock screen.
+            if (currentAudio === audio && audio.mode.paused) retainAudio(audio)
+        }) {
+            if (currentAudio === audio && hostStopped) ordinaryBackground(audio.id)
+        }
+    }
+
+    private fun emitAudioMode(audio: CallAudio, type: String) {
+        if (currentAudio !== audio) return
+        audio.pendingEvent = if (sink == null) type else null
+        emit(mapOf("type" to type, "sessionId" to audio.id))
+    }
+
+    private fun retainAudio(audio: CallAudio): Boolean {
+        if (currentAudio !== audio || !audio.mode.eligible(presentation) || !hostStopped) return false
+        if (audio.mode.audioOnly) return true
+        if (!audio.mode.retain(audio.lease?.running == true)) return false
+        clearBackgroundCheck()
+        emitAudioMode(audio, "hostAudioBackground")
+        resumeDeferredPhoneAudio()
+        return true
     }
 
     private fun resumeDeferredPhoneAudio() {
         val s = session ?: return
-        if (!s.audioRestoreDeferred || hostStopped || audioVisibility.stopped) return
+        if (!s.audioRestoreDeferred || !mayResumeAudio(s)) return
         onPhoneState(s, phone.read())
         if (gate.isCurrent(s.ticket) && s.phoneState == PhoneCallState.IDLE && s.audioRestoreDeferred) {
             restoreAfterRing(s)
@@ -689,7 +846,21 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         check(Looper.myLooper() == Looper.getMainLooper())
         hostStopped = true
         val s = session
-        val staged = preflightId?.takeIf {
+        val audio = currentAudio
+        if (audio != null && audio.mode.eligible(presentation)) {
+            if (s != null) onPhoneState(s, phone.read()) else observePreflightState(audio.id, phone.read())
+            if (currentAudio !== audio) return
+            val rtc = engine
+            if (!hasGrantedMedia() || audio.lease?.current != true ||
+                !audio.mode.pause(hasEngine = rtc != null) { enabled -> rtc?.enableLocalVideo(enabled) ?: -1 }) {
+                ordinaryBackground(audio.id)
+                return
+            }
+            if (retainAudio(audio)) return
+            // Service promotion can still be queued behind onStop. The existing short
+            // phone-state check below bounds the wait, with camera capture already off.
+        }
+        val staged = waitingAudio?.id ?: preflightId?.takeIf {
             s == null && presentation["sessionId"] == it && presentation["phase"] == "waiting"
         }
         val id = s?.takeIf { it.result == null }?.id ?: staged
@@ -712,6 +883,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         // A full-screen dialer's onStop may beat its ringing broadcast, even before RTC admission.
         backgroundCheck = Runnable {
             backgroundCheck = null
+            if (audio != null && retainAudio(audio)) return@Runnable
             if ((session?.id == id || preflightId == id) && !covered()) ordinaryBackground(id)
         }.also { main.postDelayed(it, 400L) }
     }
@@ -764,15 +936,20 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         }
         if (state == PhoneCallState.RINGING || wasRinging) {
             emit(s, "systemCallState", mapOf("state" to state.wire))
-            // A confirmed full-screen ring can leave us stopped after a missed call
-            // (for example on the lock screen). Restore when the covered Activity returns.
+            // A running microphone service also allows recovery on the lock screen.
             if (state == PhoneCallState.RINGING) applyPhoneAudio(s, state)
-            else restoreAfterRing(s)
+            else {
+                restoreAfterRing(s)
+                if (!hostStopped && s.backgroundCall.videoDeferred) bindVideos(force = true)
+            }
         }
     }
 
+    private fun mayResumeAudio(s: Session) = (!hostStopped && !audioVisibility.stopped) ||
+        (s.backgroundCall.audioOnly && s.audio.lease?.running == true)
+
     private fun deferPhoneAudio(s: Session): Boolean {
-        s.audioRestoreDeferred = hostStopped || audioVisibility.stopped
+        s.audioRestoreDeferred = !mayResumeAudio(s)
         return s.audioRestoreDeferred
     }
 
@@ -782,7 +959,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         val rtc = engine ?: return
         fun recoverCapture() {
             if (!gate.isCurrent(s.ticket) || generation != s.captureRecoveryGeneration ||
-                s.phoneState != PhoneCallState.IDLE || hostStopped || audioVisibility.stopped || phone.read().busy) return
+                s.phoneState != PhoneCallState.IDLE || !mayResumeAudio(s) || phone.read().busy) return
             val recovered = s.phoneAudio.restoreCapture {
                 rtc.enableLocalAudio(true).also { mediaDiagnostic(s, "phoneCaptureRecovery code=$it") }
             }
@@ -835,6 +1012,16 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
     private fun bindVideos(force: Boolean = false): Exception? {
         val rtc = engine ?: return if (force) IllegalStateException("RTC is not ready") else null
         val s = session ?: return null
+        if (s.backgroundCall.paused) return null
+        if (s.backgroundCall.videoDeferred) {
+            if (!force || hostStopped || !s.backgroundCall.joined || !s.backgroundCall.cameraWanted ||
+                s.phoneState.busy || !s.backgroundCall.eligible(presentation)) return null
+            if (!activateDeferredVideo(s, rtc)) {
+                emit(s, "videoBindingError", mapOf("role" to "local",
+                    "details" to errorDetails("rebindVideo", "retryOperation")))
+                return IllegalStateException("Camera could not start after audio-only join")
+            }
+        }
         val bindings = CanvasBindings { role, success, code ->
             if (success) emit(s, "videoBound", mapOf("role" to role))
             else emit(s, "videoBindingError", mapOf("role" to role, "details" to errorDetails("rebindVideo", "retryOperation", code)))
@@ -861,6 +1048,12 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             bindings.apply("remote", remote != null) { rtc.setupRemoteVideo(VideoCanvas(remote, VideoCanvas.RENDER_MODE_HIDDEN, uid)) }
         }
         if (uid == null) { boundUid = null; boundRemote = null }
+        if (force && !hostStopped && s.backgroundCall.eligible(presentation) &&
+            !s.backgroundCall.restore(rtc::enableLocalVideo)) {
+            emit(s, "videoBindingError", mapOf("role" to "local",
+                "details" to errorDetails("rebindVideo", "retryOperation")))
+            return IllegalStateException("Camera could not resume")
+        }
         return bindings.failure
     }
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {

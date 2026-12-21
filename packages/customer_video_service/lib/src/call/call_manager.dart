@@ -16,6 +16,7 @@ class CallManager extends SessionNotifier {
       this.credentialsTimeout = const Duration(seconds: 30),
       this.mediaOptions = const CallMediaOptions(),
       this.nativeHost = false,
+      this.keepAudioInBackground = false,
       this.mediaOnlyPreview = false}) {
     _subscription = transport.events.listen(_onEvent, onError: (_) {
       if (!_disposed && phase != CallPhase.ending) {
@@ -28,14 +29,36 @@ class CallManager extends SessionNotifier {
   final RtcTransport transport;
   final CallMediaOptions mediaOptions;
   final bool nativeHost, mediaOnlyPreview;
+  final bool keepAudioInBackground;
   CallMediaOptions get _callMedia => _session?.mediaOptions ?? mediaOptions;
   bool get _allowMediaPreview =>
       mediaOnlyPreview && _session?.waitForAdmission == false;
   final _userActions = StreamController<CallUserAction>.broadcast(sync: true);
   Stream<CallUserAction> get userActions => _userActions.stream;
   bool _nativeReady = false;
+  // The agent may have its camera off. Use the business answer and a confirmed
+  // channel join, never a video frame or the SDK accepting a join request.
+  bool get _canKeepAudio =>
+      nativeHost &&
+      keepAudioInBackground &&
+      !_probe &&
+      _nativeReady &&
+      _joined &&
+      businessState == CallBusinessState.accepted;
+  // Preserve the native waiting grant through the handoff. Either the join
+  // result or the joined callback may arrive first.
+  bool get _waitingAudio =>
+      _session?.waitingAudio == true &&
+      _phase != CallPhase.ending &&
+      !_canKeepAudio;
+  bool get backgroundAudioActive =>
+      (_waitingAudio || _canKeepAudio) && _session!.backgroundAudioActive;
   bool get controlsReady =>
-      _nativeReady && hasWindow && !_probe && _phase != CallPhase.ending;
+      _nativeReady &&
+      hasWindow &&
+      !_probe &&
+      _phase != CallPhase.ending &&
+      !backgroundAudioActive;
   bool localWeak = false, remoteWeak = false;
   int? _expectedPeer;
   VideoQuality? quality;
@@ -369,11 +392,32 @@ class CallManager extends SessionNotifier {
     _syncPresentation();
   }
 
+  bool prepareWaitingAudio(String id) {
+    _requireSession(id);
+    final session = _session!;
+    if (!nativeHost ||
+        !keepAudioInBackground ||
+        transport is! SystemCallMonitor ||
+        !session.waitForAdmission ||
+        !session.canAdmit ||
+        session.pending ||
+        session.admission != null ||
+        _phase != CallPhase.waiting ||
+        systemCallRinging ||
+        !awaitingAnswer) {
+      return false;
+    }
+    session.waitingAudio = true;
+    _syncPresentation();
+    return true;
+  }
+
   Future<CallStartResult> admit(String id, CallCredentials credentials,
       {CameraFacing? initialCameraFacing}) async {
     _requireSession(id);
     final session = _session!;
-    if (!session.canAdmit) {
+    if (!session.canAdmit ||
+        (session.waitingAudio && businessState != CallBusinessState.accepted)) {
       throw const CallException(CallErrorCode.invalidArgument);
     }
     final pending = session.admission;
@@ -421,6 +465,7 @@ class CallManager extends SessionNotifier {
     _nativeJoinRequested = true;
     await transport.invoke('join', {
       'sessionId': id,
+      if (session.waitingAudio) 'waitingAudio': true,
       'appId': settings.appId.trim(),
       'channel': settings.channel.trim(),
       'token': settings.token.trim(),
@@ -642,8 +687,8 @@ class CallManager extends SessionNotifier {
     return hangup(reason: reason);
   }
 
-  // No engine exists before join. Retry with the same ID and accept either
-  // acknowledgement, without retaining media ownership for a stuck observer.
+  // A pre-join observer can also own local capture. Retry with the same ID
+  // and accept either acknowledgement. Never unlock unconfirmed capture.
   Future<ReleaseStatus> _stopObservation(
       SystemCallMonitor monitor, String id) async {
     const timeout = Duration(seconds: 2);
@@ -704,6 +749,11 @@ class CallManager extends SessionNotifier {
         final monitor = transport;
         if (!_probe && !_nativeJoinRequested && monitor is SystemCallMonitor) {
           release = await _stopObservation(monitor as SystemCallMonitor, id);
+          if (session.waitingAudio && release != ReleaseStatus.released) {
+            throw const CallException(CallErrorCode.cleanupFailed,
+                operation: CallOperation.leave,
+                recovery: CallRecovery.retryOperation);
+          }
         }
         if (!_probe && _nativeJoinRequested) {
           final result = await transport.invoke(
@@ -902,6 +952,17 @@ class CallManager extends SessionNotifier {
       }
       return;
     }
+    if (nativeHost &&
+        (type == 'hostAudioBackground' || type == 'hostAudioForeground')) {
+      if (!_canKeepAudio && !_waitingAudio) return;
+      final active = type == 'hostAudioBackground';
+      if (active == backgroundAudioActive) return;
+      _session!.backgroundAudioActive = active;
+      _notify();
+      return;
+    }
+    // A terminal interruption also covers native fallback when the platform
+    // cannot retain the microphone. Never ignore a real native release.
     if (nativeHost && type == 'hostBackground') {
       unawaited(hangup(reason: CallEndReason.background));
       return;
@@ -1166,6 +1227,8 @@ class CallManager extends SessionNotifier {
       'previewMiniCard': previewMiniCard,
       'miniRemoteVideo': miniRemoteVideo,
       'businessState': businessState.name,
+      if (_canKeepAudio) 'backgroundAudio': true,
+      if (_waitingAudio) 'waitingAudio': true,
       'acceptedAtMs': acceptedAt?.millisecondsSinceEpoch,
       'queueLabel': waitingLabel,
       'localAvatarPath': localAvatarPath,
@@ -1240,6 +1303,8 @@ class _CallSession {
   String? localAvatarPath;
   final CallMediaOptions mediaOptions;
   final bool waitForAdmission;
+  bool waitingAudio = false;
+  bool backgroundAudioActive = false;
   // Keep the session visible to lifecycle observers before showing any UI.
   _WaitingPresentation presentation = _WaitingPresentation.visible;
   bool get pending => presentation != _WaitingPresentation.visible;

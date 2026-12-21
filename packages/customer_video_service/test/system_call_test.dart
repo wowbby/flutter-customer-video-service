@@ -55,6 +55,108 @@ void main() {
   final busy = throwsA(isA<CallException>()
       .having((error) => error.code, 'code', CallErrorCode.systemCallBusy));
 
+  Future<String> mixedWaiting({bool enabled = true}) async {
+    controller.dispose();
+    controller = VideoServiceController(
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        keepAudioInBackground: enabled,
+        transport: native);
+    return controller.beginWaiting(deferNativeWindow: true);
+  }
+
+  Map<String, Object?> presentation() =>
+      native.calls.lastWhere((e) => e.$1 == 'updatePresentation').$2;
+
+  test('waiting grant is explicit, visible, session-scoped and pre-join',
+      () async {
+    final id = await mixedWaiting();
+    bool prepare() => controller.prepareWaitingAudio(sessionId: id);
+    expect(prepare(), isFalse);
+    controller.presentWaiting(sessionId: id, loadingOnly: true);
+    expect(prepare(), isFalse);
+    controller.presentWaiting(sessionId: id);
+    native.emit('hostAudioBackground', id);
+    expect(controller.state.media.backgroundAudioActive, isFalse);
+    native.change(id, SystemCallState.ringing);
+    expect(prepare(), isFalse);
+    native.change(id, SystemCallState.idle);
+    expect(prepare(), isTrue);
+    final sent = native.calls.length;
+    expect(prepare(), isTrue);
+    expect(native.calls, hasLength(sent));
+    expect(presentation()['waitingAudio'], isTrue);
+    expect(presentation()['backgroundAudio'], isNull);
+    await expectLater(controller.admit(sessionId: id, credentials: settings),
+        throwsA(isA<CallException>()));
+    native.emit('hostAudioBackground', id);
+    expect(controller.state.media.backgroundAudioActive, isTrue);
+    expect(controller.state.acceptedAt, isNull);
+    expect(native.calls.any((e) => e.$1 == 'join'), isFalse);
+    await controller.hangup();
+    expect(native.stopped, [id]);
+    expect(presentation()['waitingAudio'], isNull);
+    final next = await controller.beginWaiting();
+    expect(prepare, throwsA(isA<CallException>()));
+    native.emit('hostAudioBackground', id);
+    expect(controller.state.sessionId, next);
+    expect(controller.state.media.backgroundAudioActive, isFalse);
+  });
+
+  test('ordinary mixed hosts cannot authorize local pre-capture', () async {
+    final id = await mixedWaiting(enabled: false);
+    controller.presentWaiting(sessionId: id);
+    expect(controller.prepareWaitingAudio(sessionId: id), isFalse);
+    expect(presentation()['waitingAudio'], isNull);
+  });
+
+  test('joining in background retains grant across out of order SDK results',
+      () async {
+    final id = await mixedWaiting();
+    controller.presentWaiting(sessionId: id);
+    expect(controller.prepareWaitingAudio(sessionId: id), isTrue);
+    controller.updateBusinessState(
+        sessionId: id, state: CallBusinessState.ringing);
+    controller.updateBusinessState(
+        sessionId: id, state: CallBusinessState.accepted);
+    final result = Completer<void>();
+    native.handler = (method, args) async {
+      if (method == 'join') {
+        expect(args['waitingAudio'], isTrue);
+        native.emit('hostAudioBackground', id);
+        native.emit('joined', id);
+        await result.future;
+      }
+      return null;
+    };
+    final admission = controller.admit(sessionId: id, credentials: settings);
+    await Future<void>.delayed(Duration.zero);
+    expect(presentation()['waitingAudio'], isTrue);
+    expect(controller.state.media.backgroundAudioActive, isTrue);
+    result.complete();
+    await admission;
+    expect(presentation()['backgroundAudio'], isTrue);
+    expect(presentation()['waitingAudio'], isNull);
+    expect(controller.state.media.backgroundAudioActive, isTrue);
+    native.emit('hostAudioForeground', id);
+    expect(controller.state.media.backgroundAudioActive, isFalse);
+    await controller.hangup();
+    expect(native.calls.where((e) => e.$1 == 'leave'), hasLength(1));
+  });
+
+  test('pre-join capture requires explicit release before redial', () async {
+    final id = await mixedWaiting();
+    controller.presentWaiting(sessionId: id);
+    controller.prepareWaitingAudio(sessionId: id);
+    native.onStop = () async => throw PlatformException(code: 'stop_failed');
+    await expectLater(controller.hangup(), throwsA(isA<CallException>()));
+    expect(native.stopped, [id, id]);
+    expect(controller.state.phase, CallPhase.ending);
+    expect(presentation()['waitingAudio'], isNull);
+    native.onStop = null;
+    await controller.hangup();
+    expect(controller.state.hasWindow, isFalse);
+  });
+
   for (final delay in [1900, 2100, null]) {
     testWidgets('pre-join cleanup is bounded with stop delay $delay ms',
         (tester) async {

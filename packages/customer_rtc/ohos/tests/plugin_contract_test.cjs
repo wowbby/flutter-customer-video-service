@@ -20,6 +20,7 @@ function load(name, dependencies = {}) {
 let destroy = async () => {};
 let create;
 let requestPermissions = async () => ({ authResults: [0, 0] });
+let grantMedia = true;
 let testTime;
 const hostTypes = load('HostPresentation', {
   '@kit.BasicServicesKit': { systemDateTime: { TimeType: { STARTUP: 0 }, getUptime: () => testTime ?? performance.now() } }
@@ -40,20 +41,62 @@ let routeDevice = 2;
 const renderers = (...devices) => devices.map(deviceType => ({rendererInfo:{usage:1}, deviceDescriptors:[{deviceType}]}));
 let readRenderers = async () => renderers(routeDevice);
 const audio = {DeviceFlag:{OUTPUT_DEVICES_FLAG:1}, StreamUsage:{STREAM_USAGE_VOICE_COMMUNICATION:1}, DeviceType:{SPEAKER:1, EARPIECE:2, BLUETOOTH_SCO:3, WIRED_HEADSET:4},
+  AudioState:{STATE_RUNNING:2,STATE_STOPPED:3,STATE_RELEASED:4,STATE_PAUSED:5},
+  AudioChannel:{CHANNEL_1:1}, AudioSamplingRate:{SAMPLE_RATE_16000:16000},
+  AudioEncodingType:{ENCODING_TYPE_RAW:0}, AudioSampleFormat:{SAMPLE_FORMAT_S16LE:1},
+  SourceType:{SOURCE_TYPE_VOICE_COMMUNICATION:7},
   getAudioManager: () => ({getRoutingManager: () => ({getDevicesSync: () => [{deviceType:routeDevice}]}), getStreamManager: () => ({
     getCurrentAudioRendererInfoArraySync: () => renderers(routeDevice),
     getCurrentAudioRendererInfoArray: () => readRenderers()
   })})};
 const native = {
   RtcEngine: { destroy: () => destroy(), create: config => create(config) },
-  ChannelMediaOptions: class {}, LogConfig: class {}, RtcEngineConfig: class {},
+  ChannelMediaOptions: class {}, LogConfig: class {}, RtcEngineConfig: class {}, AudioTrackConfig:class {},
   CameraCapturerConfiguration: class {}, CaptureFormat: class {}, VideoEncoderConfiguration: class {},
   VideoDimensions: class { constructor(width, height) { this.width = width; this.height = height; } },
   VideoCanvas: class { constructor(id) { this.id = id; } },
-  Constants: { LocalAudioStreamReason: {INTERRUPTED:8, DEVICE_BUSY:3}, VideoSourceType: { CAMERA_PRIMARY: 0 }, CameraDirection: { REAR: 0, FRONT: 1 }, LogLevel: { NONE: 0 }, ChannelProfile: { COMMUNICATION: 0 } }
+  Constants: { AudioTrackType:{DIRECT:1}, LocalAudioStreamState:{RECORDING:1}, LocalAudioStreamReason: {INTERRUPTED:8, DEVICE_BUSY:3}, LocalVideoStreamState: {FAILED:3},
+    LocalVideoStreamReason: {FAILURE:1}, VideoSourceType: { CAMERA_PRIMARY: 0 },
+    CameraDirection: { REAR: 0, FRONT: 1 }, LogLevel: { NONE: 0 }, ChannelProfile: { COMMUNICATION: 0 } }
 };
+const sessions = [], started = [], stopped = [], listeners = new Map();
+let inventory = [], issueTask = async () => ({ continuousTaskId: started.length });
+let readTasks = async () => inventory;
+const tasks = {
+  getAllContinuousTasks: async () => readTasks(),
+  on: (name, callback) => { assert(!listeners.has(name)); listeners.set(name, callback); },
+  off: (name, callback) => { assert.equal(listeners.get(name), callback); listeners.delete(name); },
+  startBackgroundRunning: async (_context, modes, agent) => {
+    started.push({ modes, agent });
+    return issueTask();
+  },
+  stopBackgroundRunning: async (_context, id) => { stopped.push(id); }
+};
+const avSession = {
+  CallState: { CALL_STATE_ACTIVE: 2, CALL_STATE_DIALING: 3 },
+  createAVSession: async (_context, tag, type) => {
+    const session = { tag, type, states: [], commands: {}, active: false, destroyed: false,
+      on: (name, callback) => { session.commands[name] = callback; },
+      setAVCallState: async state => { session.states.push(state); },
+      setCallMetadata: async metadata => { session.metadata = metadata; },
+      activate: async () => { session.active = true; },
+      destroy: async () => { session.destroyed = true; }
+    };
+    sessions.push(session);
+    return session;
+  }
+};
+const wantAgent = { getWantAgent: async info => info, OperationType: { START_ABILITY: 1 },
+  WantAgentFlags: { UPDATE_PRESENT_FLAG: 1 } };
+const deviceInfo = { sdkApiVersion: 21 };
 const { default: Plugin } = load('CustomerRtcPlugin', {
-  '@ohos/flutter_ohos': { FlutterManager: { getInstance: () => ({getWindowStage: () => undefined}) } }, '@kit.AbilityKit': { abilityAccessCtrl: { createAtManager: () => ({requestPermissionsFromUser: requestPermissions}) } },
+  './CallMicrophone': load('CallMicrophone', {'@kit.AudioKit': {audio},
+    '@shengwang/rtc-full':native,'./HostPresentation':hostTypes}),
+  './VoipAudioTask': load('VoipAudioTask', {
+    '@kit.AbilityKit': { wantAgent }, '@kit.BackgroundTasksKit': { backgroundTaskManager: tasks },
+    '@kit.AVSessionKit': { avSession }, '@kit.BasicServicesKit': { deviceInfo }
+  }),
+  '@ohos/flutter_ohos': { FlutterManager: { getInstance: () => ({getWindowStage: () => undefined}) } }, '@kit.AbilityKit': { abilityAccessCtrl: { createAtManager: () => ({requestPermissionsFromUser: requestPermissions,checkAccessTokenSync:()=>grantMedia ? 0 : -1}) } },
   './SystemCallMonitor': load('SystemCallMonitor', {'@kit.TelephonyKit':telephony}),
   './HostPresentation': hostTypes, '@kit.AudioKit': {audio}, '@shengwang/rtc-full': native,
   './CustomerViews': {}, '../../../../../BuildProfile': { DEBUG: false },
@@ -802,6 +845,438 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   assert.equal(flutterAppLifecycle,undefined);
   create = () => { creates++; return videoEngine; };
 
+  // Use real channel, presentation, lifecycle and resource ownership code. Only the OHOS/RTC APIs are replaced.
+  const audioPlugin = new Plugin(), audioEvents = [], videoActions = [];
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const audioHost = audioPlugin.host;
+  audioPlugin.onAttachedToAbility({getAbility: () => ({context: {
+    abilityInfo: {name:'EntryAbility', bundleName:'app.bundle'},
+    applicationInfo: {accessTokenId:17},
+    getApplicationContext: () => ({on() {}, off() {}})
+  }})});
+  audioHost.connect(audioPlugin);
+  const audioSink = {success: m => audioEvents.push(Object.fromEntries(m))};
+  audioPlugin.onListen(null, audioSink);
+  let cameraError = false;
+  create = () => ({...videoEngine,
+    stopPreview: () => { videoActions.push('stopPreview'); return 0; },
+    startPreview: () => { videoActions.push('startPreview'); return 0; },
+    enableLocalVideo: enabled => { videoActions.push(enabled); return cameraError ? -1 : 0; },
+    setupLocalVideo: () => { videoActions.push('bind'); return 0; },
+    leaveChannel: () => { videoActions.push('leave'); return 0; },
+    enableLocalAudio: enabled => { videoActions.push(enabled ? 'capture' : 'stop-capture'); return 0; },
+    muteLocalAudioStream: muted => { videoActions.push(muted ? 'mute' : 'unmute'); return 0; },
+    adjustPlaybackSignalVolume: volume => { videoActions.push('play' + volume); return 0; }
+  });
+  const liveAudio = async sessionId => {
+    await invoke(audioPlugin, 'join', {...safetyArgs, sessionId});
+    const view = {sessionId, phase:'connected', mode:'mini', backgroundAudio:true};
+    await invoke(audioPlugin, 'updatePresentation', view);
+    await flush();
+    videoActions.length = 0;
+    audioEvents.length = 0;
+    return view;
+  };
+  const endAudio = async view => {
+    await invoke(audioPlugin, 'leave', view);
+    await invoke(audioPlugin, 'updatePresentation', {sessionId:null});
+    audioHost.foreground();
+    assert.equal(listeners.size, 0);
+    assert.equal(sessions.at(-1).destroyed, true);
+  };
+  const lifecycle = () => audioEvents.filter(e => e.type.startsWith('host')).map(e => [e.type, e.sessionId]);
+  const retained = await liveAudio('voice');
+  assert.deepEqual(started[0].modes, ['voip']);
+  assert.equal(started[0].agent.wants[0].abilityName, 'EntryAbility');
+  const av = sessions[0];
+  assert.equal(av.active, true);
+  assert.equal(av.type, 'voice_call');
+  assert.deepEqual(av.states.at(-1), {state:2, muted:false});
+  await invoke(audioPlugin, 'setMuted', {...retained, muted:true});
+  await flush();
+  assert.deepEqual(av.states.at(-1), {state:2, muted:true});
+  audioHost.background();
+  audioHost.background();
+  await invoke(audioPlugin, 'updatePresentation', {...retained, phase:'reconnecting', muted:true});
+  assert.equal(started.length, 1);
+  assert.deepEqual(videoActions, ['mute','stopPreview',false]);
+  assert.equal(audioPlugin.session, 'voice');
+  assert.equal(audioHost.snapshot.mode, 'mini');
+  assert.deepEqual(lifecycle(), [['hostAudioBackground','voice']]);
+  audioHost.foreground();
+  audioHost.foreground();
+  assert.deepEqual(videoActions, ['mute','stopPreview',false,true,'startPreview','bind']);
+  assert.deepEqual(lifecycle(), [['hostAudioBackground','voice'],['hostAudioForeground','voice']]);
+  assert.deepEqual(Object.keys(av.commands), ['hangUp']);
+  await invoke(audioPlugin,'setCameraEnabled',{...retained,enabled:false});
+  videoActions.length = 0;
+  audioPlugin.onCancel(null);
+  audioHost.background();
+  audioPlugin.onListen(null, audioSink);
+  assert.deepEqual(lifecycle().at(-1), ['hostAudioBackground','voice']);
+  audioHost.foreground();
+  assert.equal(videoActions.includes(true),false,'the user disabled their camera');
+  audioHost.background();
+  await invoke(audioPlugin,'setCameraEnabled',{...retained,enabled:true});
+  assert.equal(videoActions.includes(true),false,'late controls may not reactivate background capture');
+  audioHost.foreground();
+  assert.equal(videoActions.includes(true),true);
+  audioHost.background();
+  av.commands.hangUp();
+  assert.equal(audioEvents.at(-1).action, 'hangup');
+  await endAudio(retained);
+  assert.deepEqual(stopped, [1]);
+  assert.equal(videoActions.at(-1),'leave');
+
+  const cancelled = await liveAudio('revoked');
+  av.commands.hangUp();
+  assert.equal(audioEvents.some(e => e.action === 'hangup'), false, 'old controls cannot affect a new call');
+  audioHost.background();
+  listeners.get('continuousTaskCancel')({id:1});
+  assert.equal(audioPlugin.session, 'revoked');
+  listeners.get('continuousTaskCancel')({id:2});
+  await flush();
+  assert.equal(audioPlugin.session, null);
+  assert.deepEqual(lifecycle().at(-1), ['hostBackground','revoked']);
+  await endAudio(cancelled);
+  assert.deepEqual(stopped, [1], 'already cancelled by the OS');
+
+  let completeStart;
+  issueTask = () => new Promise(resolve => { completeStart = resolve; });
+  const late = await liveAudio('late-task');
+  audioHost.background();
+  audioHost.foreground();
+  const releaseTask = endAudio(late);
+  await flush();
+  await assert.rejects(invoke(audioPlugin,'join',{...safetyArgs,sessionId:'racing'}),e => e.code === 'busy');
+  completeStart({continuousTaskId:3});
+  await releaseTask;
+  assert.deepEqual(stopped,[1,3],'a late grant must be released before redial');
+
+  issueTask = async () => { throw Error('denied'); };
+  const denied = await liveAudio('denied');
+  assert.equal(audioPlugin.session,'denied','resource refusal does not end a foreground call');
+  audioHost.background();
+  await new Promise(resolve => setTimeout(resolve,450));
+  assert.deepEqual(lifecycle(),[['hostBackground','denied']]);
+  await endAudio(denied);
+  inventory = [{abilityName:'EntryAbility',continuousTaskId:71,backgroundModes:['voip'],suspendState:false}];
+  const count = started.length;
+  const shared = await liveAudio('existing-task');
+  audioHost.background();
+  assert.deepEqual(lifecycle(),[['hostAudioBackground','existing-task']]);
+  await endAudio(shared);
+  assert.equal(started.length, count);
+  assert.deepEqual(stopped,[1,3],'do not stop an external task');
+
+  const declined = await liveAudio('decline-in-background');
+  audioPlugin.audioLifecycle.onApplicationBackground();
+  audioHost.background();
+  videoActions.length = 0;
+  signal(0,1);
+  audioPlugin.handlers(declined.sessionId, audioPlugin.generation).onLocalAudioStateChanged(3,8);
+  signal(0,0);
+  assert.deepEqual(videoActions,['mute','play0','capture','unmute','play100'],
+    'a declined phone call restores duplex audio immediately without opening the camera');
+  assert.equal(audioPlugin.session, declined.sessionId);
+  assert.deepEqual(lifecycle(), [['hostAudioBackground',declined.sessionId]]);
+  audioHost.foreground();
+  audioPlugin.audioLifecycle.onApplicationForeground();
+  await invoke(audioPlugin,'setMuted',{...declined, muted:true});
+  audioHost.background();
+  videoActions.length = 0;
+  signal(0,1);
+  audioPlugin.handlers(declined.sessionId, audioPlugin.generation).onLocalAudioStateChanged(3,8);
+  signal(0,0);
+  assert.deepEqual(videoActions,['mute','play0','mute','play100'],
+    'decline must preserve an intentional mute while restoring playback in the background');
+  signal(0,1);
+  signal(0,3);
+  assert.equal(audioPlugin.session,null);
+  await endAudio(declined);
+  currentPhoneState = 0;
+
+  const interrupted = await liveAudio('ringing');
+  audioHost.background();
+  signal(0,1);
+  listeners.get('continuousTaskSuspend')({continuousTaskId:71});
+  signal(0,0);
+  assert.ok(videoActions.includes('mute'));
+  assert.ok(!videoActions.includes('unmute'));
+  audioHost.foreground();
+  assert.ok(videoActions.includes('unmute'));
+  audioHost.background();
+  signal(0,3);
+  assert.equal(audioPlugin.session,null);
+  await endAudio(interrupted);
+  currentPhoneState = 0;
+
+  const failedCamera = await liveAudio('camera-fail');
+  cameraError = true;
+  audioHost.background();
+  await new Promise(resolve => setTimeout(resolve,450));
+  assert.deepEqual(lifecycle(),[['hostBackground','camera-fail']]);
+  await endAudio(failedCamera);
+  cameraError = false;
+  const restore = await liveAudio('camera-restore');
+  audioHost.background();
+  cameraError = true;
+  audioHost.foreground();
+  await new Promise(resolve => setTimeout(resolve,5));
+  assert.ok(audioEvents.some(e => e.type === 'mediaTrackState' && e.track === 'localVideo' && e.state === 3));
+  assert.equal(audioPlugin.session, 'camera-restore');
+  cameraError = false;
+  await endAudio(restore);
+
+  const suspended = await liveAudio('suspend');
+  audioHost.background();
+  listeners.get('continuousTaskSuspend')({continuousTaskId:71});
+  await flush();
+  assert.equal(audioPlugin.session, null);
+  assert.deepEqual(lifecycle().at(-1),['hostBackground','suspend']);
+  await endAudio(suspended);
+
+  deviceInfo.sdkApiVersion = 20;
+  const legacyTask = {abilityName:'EntryAbility',notificationId:8,continuousTaskId:59,backgroundModes:['voip']};
+  issueTask = async () => { inventory = [legacyTask]; return {notificationId:8}; };
+  inventory = [];
+  const legacy = await liveAudio('legacy');
+  audioHost.background();
+  assert.deepEqual(lifecycle(),[['hostAudioBackground','legacy']]);
+  await endAudio(legacy);
+  assert.deepEqual(stopped, [1,3,undefined], 'API 20 stops the task by Ability after verifying the notification');
+  inventory = [];
+  const replaced = await liveAudio('replaced');
+  inventory = [{...legacyTask,continuousTaskId:60,backgroundModes:['audioPlayback']}];
+  await endAudio(replaced);
+  assert.deepEqual(stopped, [1,3,undefined], 'API 20 must not release the replacement task');
+  deviceInfo.sdkApiVersion = 21;
+  inventory = [];
+  issueTask = async () => ({notificationId:8});
+  let queries = 0;
+  readTasks = async () => ++queries >= 3 ? [legacyTask] : [];
+  const grantRace = await liveAudio('task-inventory-lag');
+  await endAudio(grantRace);
+  assert.equal(stopped.at(-1),59,'cleanup retries task identity when the initial task inventory was stale');
+  readTasks = async () => [];
+  const unidentified = await liveAudio('unidentified');
+  const outcome = await invoke(audioPlugin,'leave', unidentified);
+  assert.equal(outcome.get('releaseStatus'), 'releasedWithWarnings',
+    'an unidentified grant cannot be reported as released');
+  assert.equal(stopped.at(-1),59,'never cancel all Ability tasks just because the platform omitted a task id');
+  await endAudio(unidentified);
+  issueTask = () => new Promise(resolve => { completeStart = resolve; });
+  const grantAfterIdle = await liveAudio('grant-after-idle');
+  audioHost.background();
+  signal(0,1);
+  signal(0,0);
+  assert.ok(!videoActions.includes('unmute'),'do not restore until the VoIP grant arrives');
+  completeStart({continuousTaskId:90});
+  await flush();
+  assert.deepEqual(videoActions.slice(-2),['unmute','play100']);
+  listeners.get('continuousTaskSuspend')({continuousTaskId:90});
+  assert.equal(audioPlugin.session, null, 'a past ringing event must not mask later task suspension');
+  await endAudio(grantAfterIdle);
+  assert.equal(stopped.at(-1),90);
+  async function waitingAudioContract() {
+    // The same granted microphone is used before and after a background answer.
+    const sources = [], pushes = [], operations = [];
+    function newSource() {
+      const source = {state:1, listeners:{}, starts:0, releases:0,
+        on(name,fn) { this.listeners[name]=fn; },
+        off(name) { delete this.listeners[name]; },
+        async start() { this.starts++; this.state=2; },
+        async stop() { this.state=3; },
+        async release() { this.releases++; this.state=4; }};
+      sources.push(source);
+      return source;
+    }
+    audio.createAudioCapturer = async settings => {
+      assert.equal(settings.capturerInfo.source,7);
+      assert.equal(settings.streamInfo.samplingRate,16000);
+      return newSource();
+    };
+    issueTask = async () => ({continuousTaskId:started.length});
+    const waiting = sessionId => ({sessionId,phase:'waiting',waitingAudio:true,businessState:'ringing',mode:'full'});
+    const answer = sessionId => ({...waiting(sessionId),phase:'joining',businessState:'accepted'});
+    const present = async snapshot => { await invoke(audioPlugin,'updatePresentation',snapshot); await flush(); };
+    const admit = (sessionId, extra={}) => invoke(audioPlugin,'join',
+      {...safetyArgs,sessionId,waitingAudio:true,cameraFacing:'rear',...extra});
+    let rtcCallbacks, joinedOptions, sdkOpens=0, joinAttempts=0;
+    create = config => {
+      sdkOpens++;
+      rtcCallbacks = config.mEventHandler;
+      return {...videoEngine,
+        createCustomAudioTrack:(type,cfg) => { assert.equal(type,1); assert.equal(cfg.enableLocalPlayback,false); return 7; },
+        destroyCustomAudioTrack:track => { operations.push(['destroyTrack',track]); return 0; },
+        pushExternalAudioFrame:(pcm,ts,rate,channels,bytes,track) => {
+          pushes.push([pcm.byteLength,ts,rate,channels,bytes,track]); return 0;
+        },
+        enableLocalAudio:v => { assert.equal(v,false,'never open a second SDK microphone'); return 0; },
+        enableAudio:()=>0,
+        muteLocalAudioStream:m => { operations.push(['mute',m]); return 0; },
+        adjustPlaybackSignalVolume:v => { operations.push(['volume',v]); return 0; },
+        updateChannelMediaOptions:v=>{ operations.push(['publishCamera',v.publishCameraTrack]); return 0; },
+        enableVideo:()=>{ operations.push('video'); return 0; },
+        startPreview:()=>{ operations.push('preview'); return 0; },
+        joinChannelWithOptions:(_t,_c,_u,o)=>{ joinAttempts++; joinedOptions=o; return 0; }
+      };
+    };
+    audioEvents.length=0;
+    const q='waiting-audio';
+    for (const extra of [{waitingAudio:false},{probe:true},{phase:'joining'},{admissionPending:true},{admissionLoading:true}]) {
+      await present({...waiting(q),...extra});
+    }
+    grantMedia=false;
+    await present(waiting(q));
+    assert.equal(sources.length,0,'no unapproved capture');
+    grantMedia=true;
+    await present(waiting(q));
+    await present(waiting(q));
+    assert.equal(sources.length,1);
+    assert.equal(sessions.at(-1).states.at(-1).state,3);
+    const source = sources[0], send = source.listeners.readData;
+    const samples = new ArrayBuffer(640);
+    send(samples);
+    audioHost.background(); audioHost.background();
+    await present({...waiting(q),mode:'mini'});
+    audioHost.foreground(); audioHost.foreground(); audioHost.background();
+    assert.deepEqual(lifecycle(),[['hostAudioBackground',q],['hostAudioForeground',q],['hostAudioBackground',q]]);
+    assert.equal(sdkOpens,0,'no SDK or channel before acceptance');
+    await assert.rejects(admit(q),e=>e.code==='invalid_arguments');
+    await assert.rejects(admit('different-room'),e=>e.code==='host_background');
+    await present(answer(q));
+    await assert.rejects(admit(q,{waitingAudio:false}),e=>e.code==='host_background');
+    testTime=1000;
+    await admit(q);
+    assert.equal(joinAttempts,1);
+    assert.equal(joinedOptions.publishCameraTrack,false);
+    assert.equal(joinedOptions.publishMicrophoneTrack,false);
+    assert.equal(joinedOptions.publishCustomAudioTrack,true);
+    assert.equal(joinedOptions.publishCustomAudioTrackId,7);
+    assert.equal(joinedOptions.autoSubscribeVideo,false);
+    send(samples);
+    assert.equal(pushes.length,0,'do not send on join acceptance');
+    rtcCallbacks.onJoinChannelSuccess('test',3);
+    rtcCallbacks.onUserJoined(11);
+    await present({sessionId:q,phase:'connected',businessState:'accepted',backgroundAudio:true});
+    assert.equal(sessions.at(-1).states.at(-1).state,2);
+    assert.deepEqual(operations,[],'background join must not enable camera or preview');
+    send(samples);
+    assert.equal(pushes.length,0,'discard frames crossing the join boundary');
+    testTime+=301;
+    send(samples);
+    assert.deepEqual(pushes,[[320,0,16000,1,2,7],[320,0,16000,1,2,7]]);
+    await invoke(audioPlugin,'setMuted',{sessionId:q,muted:true});
+    signal(0,1); signal(0,0); testTime+=500; send(samples);
+    assert.equal(pushes.length,2,'declining a call does not cancel the user mute');
+    await invoke(audioPlugin,'setMuted',{sessionId:q,muted:false});
+    testTime+=500; send(samples);
+    assert.equal(pushes.length,4);
+    signal(0,1);
+    source.state=3;
+    source.listeners.stateChange(3);
+    send(samples);
+    assert.equal(pushes.length,4,'no audio during a phone call');
+    signal(0,0); await flush();
+    assert.equal(source.starts,2,'recover the same capturer after a phone interruption');
+    testTime+=500; send(samples);
+    assert.equal(pushes.length,6);
+    audioHost.foreground();
+    assert.equal(operations.filter(x=>x==='video').length,1);
+    assert.ok(operations.includes('preview'));
+    assert.ok(operations.find(x=>x[0]==='publishCamera' && x[1]));
+    const staleRtc = rtcCallbacks;
+    await endAudio({sessionId:q});
+    assert.equal(source.releases,1);
+    assert.equal(operations.filter(x=>x[0]==='destroyTrack').length,1);
+    staleRtc.onJoinChannelSuccess('test',3);
+    send(samples); testTime=undefined;
+    assert.equal(pushes.length,6,'a queued callback cannot send after teardown');
+    await present(waiting(q));
+    assert.equal(sources.length,1,'a stale update cannot reopen the microphone');
+    const early='waiting-cancel';
+    await present(waiting(early));
+    audioHost.background();
+    await present({sessionId:early,phase:'ending'});
+    await invoke(audioPlugin,'endSystemCallObservation',{sessionId:early});
+    assert.equal(sources.at(-1).releases,1);
+    assert.equal(audioPlugin.session,null);
+    assert.equal(listeners.size,0);
+    audioHost.foreground();
+    await present(waiting('incoming-while-waiting'));
+    signal(0,1); signal(0,3);
+    await invoke(audioPlugin,'endSystemCallObservation',{sessionId:'incoming-while-waiting'});
+    assert.equal(sources.at(-1).releases,1);
+    currentPhoneState=0;
+    const baseCreate=audio.createAudioCapturer;
+    let deliverInput;
+    audio.createAudioCapturer=()=>new Promise(resolve=>{ deliverInput=resolve; });
+    await present(waiting('late-microphone'));
+    const stopping=invoke(audioPlugin,'endSystemCallObservation',{sessionId:'late-microphone'});
+    await assert.rejects(invoke(audioPlugin,'join',{...safetyArgs,sessionId:'too-soon'}),e=>e.code==='busy');
+    const lateInput=newSource();
+    deliverInput(lateInput);
+    await stopping;
+    assert.equal(lateInput.starts,0);
+    assert.equal(lateInput.releases,1);
+    assert.equal(sdkOpens,1,'no pre-answer case should have created another engine');
+    audio.createAudioCapturer=baseCreate;
+    await present(waiting('lost-while-waiting'));
+    audioHost.background();
+    listeners.get('continuousTaskCancel')({id:started.length});
+    await invoke(audioPlugin,'endSystemCallObservation',{sessionId:'lost-while-waiting'});
+    assert.equal(sources.at(-1).releases,1);
+    assert.deepEqual(lifecycle().at(-1),['hostBackground','lost-while-waiting']);
+    await present({sessionId:null});
+    audioHost.foreground();
+    await present(waiting('foreground-answer'));
+    await present(answer('foreground-answer'));
+    await admit('foreground-answer');
+    assert.equal(joinedOptions.publishCameraTrack,true);
+    assert.equal(joinedOptions.publishMicrophoneTrack,false);
+    // Returning from an arbitrarily long background period must neither
+    // recreate the capture stream nor send buffered/muted data.
+    const transition = sources.at(-1);
+    const beforeHomePushes = pushes.length;
+    testTime = 100;
+    audioHost.background();
+    rtcCallbacks.onJoinChannelSuccess('test',3);
+    await present({sessionId:'foreground-answer',phase:'connected',businessState:'accepted',backgroundAudio:true});
+    testTime += 3600000;
+    transition.listeners.readData(samples);
+    assert.equal(pushes.length,beforeHomePushes+2);
+    await invoke(audioPlugin,'setMuted',{sessionId:'foreground-answer',muted:true});
+    audioHost.foreground();
+    testTime += 1000;
+    transition.listeners.readData(samples);
+    assert.equal(pushes.length,beforeHomePushes+2);
+    assert.equal(transition.starts,1);
+    assert.equal(audioPlugin.userMuted,true);
+    testTime=undefined;
+    await endAudio({sessionId:'foreground-answer'});
+    await present(waiting('system-hangup'));
+    audioPlugin.onCancel(null);
+    sessions.at(-1).commands.hangUp();
+    await invoke(audioPlugin,'endSystemCallObservation',{sessionId:'system-hangup'});
+    assert.equal(sources.at(-1).releases,1,'system hangup releases without a Dart listener');
+    audioPlugin.onListen(null,audioSink);
+    await present(waiting('ability-teardown'));
+    audioHost.background();
+    audioHost.destroy();
+    await invoke(audioPlugin,'endSystemCallObservation',{sessionId:'ability-teardown'});
+    assert.equal(audioPlugin.session,null);
+    assert.equal(listeners.size,0);
+    assert.equal(slots.size,0);
+    await present({sessionId:null});
+    audioHost.foreground();
+    assert.equal(sources.at(-1).releases,1);
+    console.log('PASS: pre-answer permission, dialing, home, custom track, mute, phone, video restore, pre-join cancellation and late callbacks');
+  }
+  await waitingAudioContract();
+  audioPlugin.onDetachedFromEngine({});
+  create = () => { creates++; return videoEngine; };
+
   // A best-effort audio unsubscribe throwing for a departed user must not
   // skip video unsubscribe or reopen that UID after a different peer is selected.
   const peerOperations = [];
@@ -857,5 +1332,5 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     e => safeError(e, 'cleanup_failed', 'join', 'restartRequired'));
   assert.equal(creates, 2);
 
-  console.log('PASS: cleanup, stale events, permission cancellation, selected-peer subscription, media settings, mixed-host handoff, speaker route confirmation and system phone call conflicts');
+  console.log('PASS: cleanup, stale events, permissions, selected peer, media, mixed-host handoff, audio routes, phone calls and VoIP background audio lifecycle');
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline));

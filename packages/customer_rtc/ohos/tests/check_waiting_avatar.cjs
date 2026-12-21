@@ -33,7 +33,7 @@ const Text = component({
 });
 const runtime = {
   exports: {}, require: () => ({}), ViewPU: class {}, Image, ImageFit: {},
-  Stack, Column, Text, Color: {}, TextAlign: {}, HorizontalAlign: {}, Alignment: {},
+  Stack, Column, Text, If: component({}), Color: {}, TextAlign: {}, HorizontalAlign: {}, Alignment: {},
   ViewStackProcessor: {visualState() {}}
 };
 vm.runInNewContext(js, runtime);
@@ -83,6 +83,26 @@ for (const initialHeight of [0, 150]) test(`waiting avatar follows layout from $
     updateAvatar(1, false);
     assert.deepEqual([Image.w, Image.h], [diameter, diameter], `avatar after resize to ${height} vp`);
   }
+});
+
+test('show the microphone disclosure only during authorized pre-answer capture', () => {
+  const state = {mode:'full', waitingAudio:false, accepted:false};
+  const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {
+    state: {value:state}, widthVp: {value:375}, heightVp: {value:700}
+  });
+  view.endControl = () => {};
+  view.ifElseBranchUpdateFunction = (_n, render) => render();
+  view.observeComponentCreation2 = (update, type) => {
+    if (type === Text || type === runtime.If) update(1, true);
+  };
+  view.waiting();
+  assert.doesNotMatch(Text.value,/麦克风/);
+  state.waitingAudio = true;
+  view.waiting();
+  assert.match(Text.value,/等待时使用麦克风，接通后才发送语音/);
+  state.accepted = true;
+  view.waiting();
+  assert.doesNotMatch(Text.value,/麦克风/);
 });
 
 // Reuse the compiled closures across state changes and resizes, just as ArkUI

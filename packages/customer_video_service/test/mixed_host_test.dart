@@ -66,6 +66,100 @@ void main() {
     expect(frames.last['admissionLoading'], isFalse);
   });
 
+  Map<String, Object?> lastPresentation() =>
+      transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+
+  Future<String> waiting({bool keepAudio = true}) async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        keepAudioInBackground: keepAudio);
+    return controller.beginWaiting();
+  }
+
+  for (final answerFirst in [true, false]) {
+    test(
+        'background audio needs both business answer and RTC join '
+        '(answer first: $answerFirst)', () async {
+      final id = await waiting();
+      void answer() => controller.updateBusinessState(
+          sessionId: id, state: CallBusinessState.accepted);
+      expect(lastPresentation()['backgroundAudio'], isNot(true));
+      if (answerFirst) answer();
+      await controller.admit(sessionId: id, credentials: settings);
+      expect(lastPresentation()['backgroundAudio'], isNot(true));
+      transport.emit('joined', id);
+      if (!answerFirst) {
+        expect(lastPresentation()['backgroundAudio'], isNot(true));
+        answer();
+      }
+      // A camera-off seat need never send a remote frame.
+      expect(lastPresentation()['backgroundAudio'], isTrue);
+      await controller.setMuted(true);
+      await controller.setCameraEnabled(false);
+      controller.minimize();
+      final accepted = controller.state.acceptedAt;
+      transport.emit('hostAudioBackground', id);
+      transport.emit('hostAudioBackground', id);
+      transport.emit('connection', id, {'state': 'reconnecting'});
+      expect(lastPresentation()['backgroundAudio'], isTrue);
+      expect(controller.state.media.backgroundAudioActive, isTrue);
+      expect(controller.state.media.controlsReady, isFalse);
+      await expectLater(
+          controller.setCameraEnabled(true), throwsA(isA<CallException>()));
+      transport.emit('connection', id, {'state': 'connected'});
+      transport.emit('hostAudioForeground', 'stale');
+      expect(controller.state.media.backgroundAudioActive, isTrue);
+      transport.emit('hostAudioForeground', id);
+      expect(controller.state.media.backgroundAudioActive, isFalse);
+      expect(controller.state.media.controlsReady, isTrue);
+      expect(controller.state.windowMode, CallWindowMode.mini);
+      expect(controller.state.media.muted, isTrue);
+      expect(controller.state.media.cameraEnabled, isFalse);
+      expect(controller.state.acceptedAt, accepted);
+      expect(transport.calls.where((c) => c.$1 == 'leave'), isEmpty);
+      expect(transport.calls.where((c) => c.$1 == 'setCameraEnabled'),
+          hasLength(1));
+      transport.emit('hostAudioBackground', id);
+      final ended = controller.ended.first;
+      transport.emit('systemCallState', id, {'state': 'active'});
+      expect((await ended).reason, CallEndReason.systemCall);
+      expect(lastPresentation()['backgroundAudio'], isNot(true));
+      final next = await controller.beginWaiting();
+      transport.emit('hostAudioBackground', id);
+      expect(controller.state.media.backgroundAudioActive, isFalse);
+      expect(controller.state.sessionId, next);
+      expect(lastPresentation()['backgroundAudio'], isNot(true));
+    });
+  }
+
+  test('native background rejection still ends an opted-in call', () async {
+    final id = await waiting();
+    controller.updateBusinessState(
+        sessionId: id, state: CallBusinessState.accepted);
+    await controller.admit(sessionId: id, credentials: settings);
+    transport.emit('joined', id);
+    transport.emit('hostAudioBackground', id);
+    final ended = controller.ended.first;
+    transport.emit('hostBackground', id);
+    expect((await ended).reason, CallEndReason.background);
+    expect(transport.calls.where((c) => c.$1 == 'leave'), hasLength(1));
+  });
+
+  test('mixed hosts must opt in to keeping audio', () async {
+    final id = await waiting(keepAudio: false);
+    await controller.admit(sessionId: id, credentials: settings);
+    controller.updateBusinessState(
+        sessionId: id, state: CallBusinessState.accepted);
+    transport.emit('joined', id);
+    expect(lastPresentation()['backgroundAudio'], isNot(true));
+    transport.emit('hostAudioBackground', id);
+    expect(controller.state.media.backgroundAudioActive, isFalse);
+    final ended = controller.ended.first;
+    transport.emit('hostBackground', id);
+    expect((await ended).reason, CallEndReason.background);
+  });
+
   // Stock Flutter does not include the HarmonyOS target.
   for (final platform in TargetPlatform.values.where((p) => p.name == 'ohos')) {
     testWidgets('HarmonyOS coalesces short controls and protects slow ones',
