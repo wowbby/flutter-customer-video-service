@@ -399,10 +399,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     onAdmissionLoading?(loading ? id : nil)
     let retry = presentation["errorCode"] as? String == "cleanupFailed"
     let hide = !retry && (pending || (ending && overlay.sessionId != id))
-    var snapshot = presentation
-    snapshot["waitingMicrophoneActive"] = waitingMic?.running == true &&
-      presentation["waitingAudio"] as? Bool == true && !ending
-    overlay.display(hide ? [:] : snapshot, receivedAt: presentationReceivedAt, announceWeak: announceWeak)
+    overlay.display(hide ? [:] : presentation, receivedAt: presentationReceivedAt, announceWeak: announceWeak)
   }
 
   /// Identify the outgoing container so an old transition cannot detach its successor.

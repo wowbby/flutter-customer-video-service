@@ -32,7 +32,7 @@ rtc.attachNativeHost(contentRoot)
 
 业务已接听且 RTC 已入房时，Dart 发送 `backgroundAudio: true`。插件沿用等待阶段的服务，或在前台为直接接通的会话启动服务。已接通的会话在后台保留同一房间、语音和用户的静音选择。回前台后按用户的摄像头选择恢复采集，重新绑定画布。未启用保留、仅窗口测试、服务不可用或无法暂停摄像头时沿用原有中断处理，`hostBackground` 表示结束。停止等待监听、等待结束、接起系统电话、退出通话或销毁引擎时，插件释放对应会话的服务。系统终止的会话不会自动重建。
 
-接入方应保留库清单中的 `CallAudioService`、麦克风和相机权限以及 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE` 和 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`。通知显示受系统和用户设置控制。组件不主动弹出通知授权框，不申请系统悬浮窗权限。
+接入方应保留库清单中的 `CallAudioService`、麦克风和相机权限以及 `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MICROPHONE` 和 `FOREGROUND_SERVICE_MEDIA_PLAYBACK`。等待时前台服务通知只显示标题「等待接听」。接通后标题更新为「视频客服通话中」，正文为「点击返回通话」。通知显示受系统和用户设置控制。组件不主动弹出通知授权框，不申请系统悬浮窗权限。
 
 真机回归需覆盖等待中按 Home 或锁屏、后台坐席接听、等待取消、快速反复切换、用户关摄像头或静音、系统来电拒接与接听、后台远端挂断。配合真实对端核对接听前没有采集和发流，后台接通后双方语音可用且本机摄像头未打开，返回前台后原房间继续通话，结束后通知与服务消失。
 

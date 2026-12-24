@@ -109,7 +109,7 @@ export class VoipAudioTask {
   private async publishState(metadata: boolean): Promise<void> {
     if (!this.av || this.closed) { return; }
     if (metadata) {
-      await this.av.setCallMetadata({ name: this.dialing ? '视频客服 · 等待接听，麦克风使用中' : '视频客服' });
+      await this.av.setCallMetadata({ name: this.dialing ? '等待接听' : '视频客服' });
     }
     if (!this.closed) {
       const state = this.dialing ? avSession.CallState.CALL_STATE_DIALING : avSession.CallState.CALL_STATE_ACTIVE;

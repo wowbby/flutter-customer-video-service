@@ -143,11 +143,11 @@ class CallAudioService : Service() {
         }
         return builder.setSmallIcon(android.R.drawable.stat_sys_phone_call)
             .setContentTitle(when (waiting) {
-                true -> "正在等待视频客服接听"
+                true -> "等待接听"
                 false -> "视频客服通话中"
                 null -> "视频客服"
             })
-            .setContentText(if (waiting == true) "接通后可在后台语音通话，点击返回" else "点击返回通话")
+            .apply { if (waiting != true) setContentText("点击返回通话") }
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

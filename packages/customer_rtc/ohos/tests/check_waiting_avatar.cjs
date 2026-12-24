@@ -85,24 +85,28 @@ for (const initialHeight of [0, 150]) test(`waiting avatar follows layout from $
   }
 });
 
-test('show the microphone disclosure only during authorized pre-answer capture', () => {
-  const state = {mode:'full', waitingAudio:false, accepted:false};
+test('waiting audio never adds a second message to the queue or fallback label', () => {
+  const state = {mode: 'full', waitingAudio: false, accepted: false, queueLabel: ''};
   const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {
-    state: {value:state}, widthVp: {value:375}, heightVp: {value:700}
+    state: {value: state}, widthVp: {value: 375}, heightVp: {value: 700}
   });
   view.endControl = () => {};
   view.ifElseBranchUpdateFunction = (_n, render) => render();
+  const labels = [];
   view.observeComponentCreation2 = (update, type) => {
     if (type === Text || type === runtime.If) update(1, true);
+    if (type === Text) labels.push(Text.value);
   };
-  view.waiting();
-  assert.doesNotMatch(Text.value,/麦克风/);
-  state.waitingAudio = true;
-  view.waiting();
-  assert.match(Text.value,/等待时使用麦克风，接通后才发送语音/);
-  state.accepted = true;
-  view.waiting();
-  assert.doesNotMatch(Text.value,/麦克风/);
+  for (const label of ['', '排队中，前面还有 2 人']) {
+    state.queueLabel = label;
+    for (const [waitingAudio, accepted] of [[false, false], [true, false], [true, true]]) {
+      state.waitingAudio = waitingAudio;
+      state.accepted = accepted;
+      labels.length = 0;
+      view.waiting();
+      assert.deepEqual(labels, [label || '等待坐席接听，请稍等…']);
+    }
+  }
 });
 
 // Reuse the compiled closures across state changes and resizes, just as ArkUI
