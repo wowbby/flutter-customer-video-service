@@ -41,6 +41,7 @@ let routeDevice = 2;
 const renderers = (...devices) => devices.map(deviceType => ({rendererInfo:{usage:1}, deviceDescriptors:[{deviceType}]}));
 let readRenderers = async () => renderers(routeDevice);
 const audio = {DeviceFlag:{OUTPUT_DEVICES_FLAG:1}, StreamUsage:{STREAM_USAGE_VOICE_COMMUNICATION:1}, DeviceType:{SPEAKER:1, EARPIECE:2, BLUETOOTH_SCO:3, WIRED_HEADSET:4},
+  InterruptHint:{INTERRUPT_HINT_RESUME:1,INTERRUPT_HINT_PAUSE:2,INTERRUPT_HINT_STOP:3,INTERRUPT_HINT_MUTE:6,INTERRUPT_HINT_UNMUTE:7},
   AudioState:{STATE_RUNNING:2,STATE_STOPPED:3,STATE_RELEASED:4,STATE_PAUSED:5},
   AudioChannel:{CHANNEL_1:1}, AudioSamplingRate:{SAMPLE_RATE_16000:16000},
   AudioEncodingType:{ENCODING_TYPE_RAW:0}, AudioSampleFormat:{SAMPLE_FORMAT_S16LE:1},
@@ -55,7 +56,8 @@ const native = {
   CameraCapturerConfiguration: class {}, CaptureFormat: class {}, VideoEncoderConfiguration: class {},
   VideoDimensions: class { constructor(width, height) { this.width = width; this.height = height; } },
   VideoCanvas: class { constructor(id) { this.id = id; } },
-  Constants: { AudioTrackType:{DIRECT:1}, LocalAudioStreamState:{RECORDING:1}, LocalAudioStreamReason: {INTERRUPTED:8, DEVICE_BUSY:3}, LocalVideoStreamState: {FAILED:3},
+  Constants: { AudioTrackType:{DIRECT:1}, LocalAudioStreamState:{STOPPED:0,RECORDING:1,ENCODING:2,FAILED:3},
+    LocalAudioStreamReason: {OK:0,DEVICE_NO_PERMISSION:2,INTERRUPTED:8, DEVICE_BUSY:3, CAPTURE_FAILURE:4}, LocalVideoStreamState: {FAILED:3},
     LocalVideoStreamReason: {FAILURE:1}, VideoSourceType: { CAMERA_PRIMARY: 0 },
     CameraDirection: { REAR: 0, FRONT: 1 }, LogLevel: { NONE: 0 }, ChannelProfile: { COMMUNICATION: 0 } }
 };
@@ -130,6 +132,193 @@ function safeError(error, code, operation, recovery, sdkCode) {
   assert.equal(JSON.stringify([error.message, ...error.details]).includes('private'), false);
   return true;
 }
+async function testCaptureRecovery() {
+  // No hardware or sound. Advance the same monotonic clock used by the plugin.
+  const saveInterval = global.setInterval, saveClear = global.clearInterval;
+  const timers = new Set(), flush = () => new Promise(resolve => setTimeout(resolve, 5));
+  const tick = async ms => { testTime += ms; for (const fn of [...timers]) fn(); await flush(); };
+  const originalFactory = audio.createAudioCapturer;
+  testTime = 100;
+  global.setInterval = fn => { timers.add(fn); return fn; };
+  global.clearInterval = fn => timers.delete(fn);
+  try {
+    const id = 'capture-recovery', events = [], attempts = [];
+    const mock = engine({
+      enableLocalAudio: enabled => { attempts.push(enabled); return 0; },
+      createCustomAudioTrack: () => 7, destroyCustomAudioTrack: () => 0,
+      pushExternalAudioFrame: () => { pushes++; return 0; },
+      adjustPlaybackSignalVolume: () => 0, setEnableSpeakerphone: () => 0
+    });
+    let pushes = 0, busy = false;
+    const input = { state: 1, starts: 0, stops: 0, listeners: {},
+      on(name, fn) { this.listeners[name] = fn; }, off(name) { delete this.listeners[name]; },
+      async start() { this.starts++; if (busy) throw Error('busy'); this.state=2; },
+      async stop() { this.stops++; this.state=3; this.listeners.stateChange?.(3); },
+      async release() { this.state=4; }
+    };
+    audio.createAudioCapturer = async () => input;
+    const p = new Plugin();
+    p.context = {applicationInfo:{accessTokenId:1}};
+    p.beginVoiceTask = () => {}; // Foreground only.
+    p.sink = {success: e => events.push(Object.fromEntries(e))};
+    p.prepareWaitingAudio({sessionId:id,waitingAudio:true,phase:'waiting'});
+    assert.ok(await p.microphone.ready());
+    await input.stop();
+    await tick(1000);
+    assert.equal(input.starts,2,'interruption before answer resumes the waiting capturer');
+    await tick(4000);
+    input.listeners.readData(new ArrayBuffer(320));
+    assert.equal(pushes,0,'waiting recovery does not authorize publishing');
+    assert.equal(timers.size,0);
+    p.engine = mock;
+    p.microphone.attach(mock,{});
+    p.host.update({sessionId:id,phase:'connected',accepted:true});
+    p.handlers(id,p.generation).onJoinChannelSuccess('test', 1);
+    const frame = () => input.listeners.readData(new ArrayBuffer(320));
+    const lastState = () => events.filter(e=>e.track==='localAudio').at(-1)?.state;
+    await tick(500);
+    assert.equal(lastState(), undefined, 'running alone does not prove that data flows');
+    frame();
+    await flush();
+    assert.equal(lastState(), 1);
+    for (let i=0; i<5; i++) { testTime+=1200; frame(); await tick(100); }
+    assert.equal(input.starts,2,'silent frames are valid progress');
+    await tick(4300);
+    assert.equal(input.starts,3,'no callbacks while running requires a single serialized restart');
+    assert.equal(input.stops,2);
+    assert.equal(lastState(),3,'start success alone cannot clear capture failure');
+    await tick(500);
+    frame();
+    await flush();
+    assert.equal(lastState(),1);
+    input.listeners.audioInterrupt({hintType:6});
+    const before = pushes;
+    await tick(9000); frame();
+    assert.equal(pushes,before,'system mute prevents publishing');
+    assert.equal(input.starts,3,'do not contest an explicit system hold');
+    input.listeners.audioInterrupt({hintType:7});
+    frame();
+    assert.equal(pushes,before,'discard buffers crossing the interruption boundary');
+    await tick(500); frame();
+    assert.equal(pushes,before+1);
+    input.listeners.audioInterrupt({hintType:2});
+    input.listeners.audioInterrupt({hintType:6});
+    input.listeners.audioInterrupt({hintType:7});
+    await tick(9000); frame();
+    assert.equal(input.starts,3,'RUNNING without RESUME cannot override a system pause');
+    assert.equal(pushes,before+1);
+    input.listeners.audioInterrupt({hintType:1});
+    await tick(500); frame();
+    assert.equal(pushes,before+2);
+    busy=true;
+    await input.stop();
+    await tick(1000);
+    const busyStarts=input.starts;
+    for (let i=0; i<8; i++) { input.listeners.stateChange(3); await tick(100); }
+    assert.equal(input.starts,busyStarts,'repeat interruptions do not reset backoff');
+    await tick(9000);
+    assert.equal(p.session,id,'a prolonged background recording must not hang up the foreground call');
+    assert.ok(input.starts>busyStarts);
+    await invoke(p,'setMuted',{sessionId:id,muted:true});
+    const mutedStarts=input.starts;
+    busy=false;
+    await tick(20000);
+    assert.equal(input.starts,mutedStarts,'honor mute during retry');
+    await invoke(p,'setMuted',{sessionId:id,muted:false});
+    await tick(10000);
+    assert.equal(input.starts,mutedStarts+1);
+    await tick(400); frame(); await flush();
+    assert.equal(lastState(),1);
+    await invoke(p,'setMuted',{sessionId:id,muted:true});
+    await tick(15000);
+    await invoke(p,'setMuted',{sessionId:id,muted:false});
+    await tick(1000); frame();
+    assert.equal(input.starts,mutedStarts+1,'time spent muted does not count as missing data');
+    const staleInput = input.listeners.readData;
+    const replacement={...input,state:1,listeners:{},starts:0};
+    audio.createAudioCapturer = async () => replacement;
+    input.state=4;
+    input.listeners.stateChange(4);
+    grantMedia=false;
+    await tick(1000);
+    assert.equal(replacement.starts,0,'check permission before creating a replacement');
+    grantMedia=true;
+    await tick(8000);
+    assert.equal(replacement.starts,1,'foreground can replace a released capturer');
+    await tick(400);
+    const beforeReplacement=pushes;
+    staleInput(new ArrayBuffer(320));
+    assert.equal(pushes,beforeReplacement);
+    replacement.listeners.readData(new ArrayBuffer(320));
+    assert.equal(pushes,beforeReplacement+1);
+    let finishStop;
+    replacement.stop=()=>new Promise(done=>{finishStop=()=>{replacement.state=3; done();};});
+    await tick(5000);
+    const stale=[...timers];
+    const cleanup=p.stopSession();
+    finishStop();
+    await cleanup;
+    assert.equal(replacement.starts,1,'ending during asynchronous stop cannot reopen the input');
+    assert.equal(timers.size,0);
+    p.session=id; p.engine=mock;
+    p.captureInterrupted=true;
+    for (const fn of stale) fn();
+    assert.ok(!attempts.includes(true),'old timer cannot touch a replacement call');
+    attempts.length=0;
+    const sdk=p.handlers(id,p.generation);
+    sdk.onLocalAudioStateChanged(3,3);
+    await tick(1200);
+    assert.deepEqual(attempts,[true]);
+    assert.equal(p.captureInterrupted,true,'SDK return code is not evidence of recording');
+    sdk.onLocalAudioStateChanged(3,8);
+    await tick(400);
+    assert.deepEqual(attempts,[true]);
+    p.audioLifecycle.onApplicationBackground();
+    await tick(12000);
+    assert.deepEqual(attempts,[true],'no unexpected background capture');
+    p.audioLifecycle.onApplicationForeground();
+    await tick(10000);
+    assert.equal(attempts.at(-1),true);
+    assert.ok(attempts.length>1);
+    sdk.onLocalAudioStateChanged(1,0);
+    await tick(7000); await tick(7000);
+    assert.equal(attempts.filter(x=>!x).length,1,'cycle at most once during a prolonged conflict');
+    assert.equal(p.captureInterrupted,true,'initial recording callback is not encoding');
+    assert.equal(lastState(),3);
+    sdk.onLocalAudioStats({sentBitrate:24});
+    assert.equal(p.captureInterrupted,true,'the first stats may be stale');
+    sdk.onLocalAudioStateChanged(3,3);
+    sdk.onLocalAudioStats({sentBitrate:24});
+    assert.equal(p.captureInterrupted,true,'a second interruption invalidates the partial interval');
+    sdk.onLocalAudioStats({sentBitrate:0});
+    assert.equal(p.captureInterrupted,true);
+    sdk.onLocalAudioStats({sentBitrate:24});
+    await flush();
+    assert.equal(p.captureInterrupted,false);
+    assert.equal(lastState(),1);
+    assert.equal(timers.size,0);
+    mock.enableLocalAudio = value => { attempts.push(value); return -1; };
+    attempts.length=0;
+    sdk.onLocalAudioStateChanged(3,4);
+    await tick(1000);
+    for (let i=0; i<8; i++) { sdk.onLocalAudioStateChanged(3,3); await tick(200); }
+    assert.deepEqual(attempts,[true],'a denied command backs off without toggling capture');
+    await tick(9000);
+    assert.deepEqual(attempts,[true,true]);
+    sdk.onLocalAudioStateChanged(2,0);
+    assert.equal(p.captureInterrupted,false);
+    const restored=attempts.length;
+    await tick(20000);
+    assert.equal(attempts.length,restored);
+    await p.stopSession();
+    assert.equal(timers.size,0);
+    p.host.update({sessionId:null});
+    console.log('PASS: interrupted, starved and held capture, bounded retries, confirmed recovery and stale timers');
+  } finally {
+    global.setInterval=saveInterval; global.clearInterval=saveClear;
+    audio.createAudioCapturer=originalFactory; testTime=undefined;
+  }
+}
 async function testSpeakerRoute() {
   const actions = [], routes = [], reads = [];
   const plugin = active('route', engine({
@@ -151,7 +340,7 @@ async function testSpeakerRoute() {
     reads.shift()(renderers(1));
     await wait(10);
     assert.deepEqual(routes, ['speaker'], 'route confirmation need not wait for RTC stats');
-    assert.deepEqual(actions, [true], 'retry only observation, never the command');
+    assert.deepEqual(actions, [true], 'no repeat after the device confirms the requested route');
 
     await toggle(false);
     const stale = reads.shift();
@@ -199,9 +388,14 @@ async function testSpeakerRoute() {
     readRenderers = async () => [[], renderers(1, 2)][samples++] ?? renderers(2);
     await toggle(true);
     await wait(750);
-    assert.equal(samples, 4, 'stop after a short bounded series of observations');
+    assert.equal(samples, 5, 'confirm the one retry through another observation');
     assert.deepEqual(routes, ['speaker','bluetooth','wired','earpiece'], 'missing output is not a route change');
-    assert.equal(actions.length, actionCount + 1);
+    assert.equal(actions.length, actionCount + 2, 'one bounded retry for an observed built-in mismatch');
+    routeDevice = audio.DeviceType.WIRED_HEADSET;
+    await toggle(true);
+    await wait(420);
+    assert.equal(actions.length, actionCount + 3, 'do not repeat a command after a headset was connected');
+    routeDevice = audio.DeviceType.EARPIECE;
     plugin.engine.setEnableSpeakerphone = () => -11;
     const beforeError = samples;
     await assert.rejects(toggle(false), error => safeError(error, 'sdkError', 'setSpeaker', 'retryOperation', -11));
@@ -218,6 +412,7 @@ async function testSpeakerRoute() {
 // A dangling promise alone does not keep Node alive. Fail if a plugin method never replies.
 const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); process.exit(1); }, 10000);
 (async () => {
+  await testCaptureRecovery();
   await testSpeakerRoute();
   const {CallWindowBars} = load('CallWindowBars', {'@kit.ArkUI': {}});
   const barCalls = [], original = {statusBarColor: '#ff663322', statusBarContentColor: '#ff010203'};

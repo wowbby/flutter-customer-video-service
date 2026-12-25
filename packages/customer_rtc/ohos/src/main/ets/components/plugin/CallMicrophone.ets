@@ -17,18 +17,29 @@ export class CallMicrophone {
   private sendAfter: number = 0;
   private pending: Promise<boolean>;
   private releasing?: Promise<void>;
-  private failures: number = 0;
-  private failed: () => void;
+  private lastPush: number = 0;
+  private awaitingFrame: boolean = true;
+  private paused: boolean = false;
+  private systemMuted: boolean = false;
+  private interruptedStop: boolean = false;
+  private restarting: boolean = false;
+  private flowing: () => void;
   private interrupted: () => void;
 
-  constructor(canStart: () => boolean, interrupted: () => void, failed: () => void) {
+  constructor(canStart: () => boolean, interrupted: () => void, flowing: () => void) {
     this.interrupted = interrupted;
-    this.failed = failed;
+    this.flowing = flowing;
     this.pending = this.open(canStart).catch(() => false);
   }
 
   get running(): boolean {
     return !this.closed && this.capturer?.state === audio.AudioState.STATE_RUNNING;
+  }
+
+  get suspended(): boolean { return this.paused || this.systemMuted; }
+  get stalled(): boolean {
+    return this.interruptedStop || (this.joined && !this.blocked && !this.suspended &&
+      monotonicMs() - Math.max(this.lastPush, this.sendAfter) >= 3000);
   }
 
   async ready(): Promise<boolean> {
@@ -47,26 +58,67 @@ export class CallMicrophone {
       capturerInfo: { source: audio.SourceType.SOURCE_TYPE_VOICE_COMMUNICATION, capturerFlags: 0 }
     });
     this.capturer = input;
-    if (this.closed || !canStart()) { return false; }
-    input.on('readData', this.consume);
+    if (this.closed || !canStart()) {
+      await input.release();
+      this.capturer = undefined;
+      return false;
+    }
+    input.on('readData', data => {
+      if (input === this.capturer) { this.consume(data); }
+    });
     input.on('stateChange', state => {
-      if (!this.closed && (state === audio.AudioState.STATE_STOPPED || state === audio.AudioState.STATE_PAUSED ||
+      if (!this.closed && input === this.capturer &&
+          (state === audio.AudioState.STATE_STOPPED || state === audio.AudioState.STATE_PAUSED ||
           state === audio.AudioState.STATE_RELEASED)) {
-        this.hold(true);
+        this.awaitingFrame = true;
         this.interrupted();
       }
     });
+    try {
+      input.on('audioInterrupt', event => {
+        if (this.closed || input !== this.capturer) { return; }
+        const hint = event.hintType;
+        // A pause and a mute can overlap. STOP may have no matching end.
+        switch (hint) {
+          case audio.InterruptHint.INTERRUPT_HINT_PAUSE: this.paused = true; break;
+          case audio.InterruptHint.INTERRUPT_HINT_MUTE: this.systemMuted = true; break;
+          case audio.InterruptHint.INTERRUPT_HINT_STOP: this.interruptedStop = true; break;
+          case audio.InterruptHint.INTERRUPT_HINT_RESUME: this.paused = false; break;
+          case audio.InterruptHint.INTERRUPT_HINT_UNMUTE: this.systemMuted = false; break;
+          default: return;
+        }
+        this.awaitingFrame = true;
+        if (this.suspended || this.interruptedStop) { this.interrupted(); }
+        else { this.sendAfter = monotonicMs() + 300; }
+      });
+    } catch (_) {} // State and frame progress remain available without focus events.
     await input.start();
     return this.running;
   }
 
-  // A phone interruption can suspend the system stream rather than just
-  // muting its samples. Serialize any restart with destruction of this lease.
-  resume(): Promise<boolean> {
+  // Serialize restart with destruction. Keep the same granted stream whenever
+  // possible. A replacement needs the original foreground authorization again.
+  resume(canStart: () => boolean, canOpen: () => boolean): Promise<boolean> {
+    this.awaitingFrame = true;
+    this.restarting = true;
     this.pending = this.pending.then(async () => {
-      if (!this.closed && this.capturer && !this.running) { await this.capturer.start(); }
+      if (this.closed || this.suspended || !canStart()) { return false; }
+      const input = this.capturer;
+      if (!input || input.state === audio.AudioState.STATE_RELEASED) {
+        if (!canOpen()) { return false; }
+        this.capturer = undefined;
+        this.interruptedStop = false;
+        return this.open(() => canOpen() && canStart());
+      }
+      if (this.running && this.stalled) { await input.stop(); }
+      if (this.closed || this.suspended || !canStart()) { return false; }
+      this.interruptedStop = false;
+      if (!this.running) { await input.start(); }
       return this.running;
-    }).catch(() => false);
+    }).catch(() => false).finally(() => {
+      this.sendAfter = monotonicMs() + 300;
+      this.restarting = false;
+    });
     return this.pending;
   }
 
@@ -96,29 +148,27 @@ export class CallMicrophone {
     if (!value) { this.sendAfter = monotonicMs() + 300; }
   }
 
-  private consume = (data: ArrayBuffer): void => {
+  private consume(data: ArrayBuffer): void {
     // Discard the whole buffer before inspecting its contents. In particular
     // nothing captured while waiting or muted can be replayed on unmute.
-    if (this.closed || !this.joined || this.blocked || !this.target || this.trackId === undefined ||
+    if (!this.joined || this.blocked || this.suspended || this.interruptedStop || this.restarting || !this.running ||
+        !this.target || this.trackId === undefined ||
         monotonicMs() < this.sendAfter) { return; }
     const size = CallMicrophone.FRAME_BYTES;
-    if (!data.byteLength || data.byteLength % size !== 0) { this.rejectFrame(); return; }
+    if (!data.byteLength || data.byteLength % size !== 0) { return; }
     for (let offset = 0; offset < data.byteLength; offset += size) {
       try {
         const frame = data.byteLength === size ? data : data.slice(offset, offset + size);
         if (this.target.pushExternalAudioFrame(frame, 0, CallMicrophone.RATE, 1, 2, this.trackId) !== 0) {
-          this.rejectFrame();
           return;
         }
-        this.failures = 0;
-      } catch (_) { this.rejectFrame(); return; }
+      } catch (_) { return; }
     }
-  };
-
-  private rejectFrame(): void {
-    if (++this.failures >= 10) {
-      this.hold(true);
-      this.failed();
+    // A successful live push, including a silent frame, is the progress signal.
+    this.lastPush = monotonicMs();
+    if (this.awaitingFrame) {
+      this.awaitingFrame = false;
+      this.flowing();
     }
   }
 
@@ -141,7 +191,8 @@ export class CallMicrophone {
     const input = this.capturer;
     if (!input) { return; }
     this.capturer = undefined;
-    try { input.off('readData', this.consume); } catch (_) {}
+    try { input.off('readData'); } catch (_) {}
+    try { input.off('audioInterrupt'); } catch (_) {}
     try { input.off('stateChange'); } catch (_) {}
     try {
       if (input.state === audio.AudioState.STATE_RUNNING) { await input.stop(); }

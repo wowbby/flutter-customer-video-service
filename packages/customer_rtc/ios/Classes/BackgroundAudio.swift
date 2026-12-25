@@ -93,6 +93,80 @@ final class BackgroundAudio {
   }
 }
 
+/// Restoring the session/playout and confirming the SDK's uplink are separate.
+/// A missing encoder callback must not lock the route or undo a user mute.
+struct AudioRecovery {
+  var interrupted = false
+  var needsRestore = false
+  var activationFailed = false
+  private(set) var capturePending = false
+  private(set) var attempts = 0
+  private var enabledAt: TimeInterval?
+  private var firstAcceptedAt: TimeInterval?
+  private var restarted = false
+
+  mutating func captureLost() {
+    capturePending = true
+    needsRestore = true
+    // A repeated busy callback invalidates the stats interval, but does not
+    // restart the six-second wait for this same incident.
+    enabledAt = nil
+  }
+
+  mutating func pauseConfirmation() {
+    enabledAt = nil
+    firstAcceptedAt = nil
+  }
+
+  mutating func beginAttempt() {
+    attempts += 1
+    needsRestore = false
+  }
+
+  mutating func finishAttempt(success: Bool, muted: Bool,
+                              now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    if !success { needsRestore = true }
+    if success && capturePending && !muted {
+      if enabledAt == nil { enabledAt = now }
+      if firstAcceptedAt == nil { firstAcceptedAt = now }
+    } else {
+      enabledAt = nil
+      if muted { pauseConfirmation() }
+    }
+    if !needsRestore && (!capturePending || muted) { attempts = 0 }
+  }
+
+  // Agora reports local statistics every two seconds. Discard the interval
+  // that may still contain samples from before the interruption.
+  func hasFreshStats(at now: TimeInterval) -> Bool {
+    enabledAt.map { now - $0 >= 2 } ?? false
+  }
+
+  // Enabling an already-enabled but stalled SDK input can be a no-op. Allow
+  // several stats intervals before a single capture restart for this failure.
+  mutating func takeRestart(muted: Bool, foreground: Bool,
+                            now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+    guard foreground, !muted, !interrupted, !restarted, capturePending,
+          let since = firstAcceptedAt, now - since >= 6 else { return false }
+    restarted = true
+    enabledAt = nil
+    return true
+  }
+
+  mutating func endCaptureRecovery() {
+    capturePending = false
+    restarted = false
+    pauseConfirmation()
+    if !needsRestore { attempts = 0 }
+  }
+
+  func retryDelay(muted: Bool, foreground: Bool) -> TimeInterval? {
+    guard needsRestore || (capturePending && !muted) else { return nil }
+    if !interrupted && needsRestore && attempts <= 3 { return 0.5 }
+    return foreground ? 3 : nil
+  }
+}
+
 /// Permissions are scoped to one observed session and are never inferred from
 /// a join request or from the presence of a camera view.
 enum WaitingAudio {

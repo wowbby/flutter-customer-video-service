@@ -108,7 +108,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         var lastDismissedRingAt = -1L
         val phoneAudio = PhoneAudioSettings()
         val backgroundCall: BackgroundCall get() = audio.mode
-        var captureRecoveryGeneration = 0
+        var captureRetry: Runnable? = null
+        var speakerSwitch: SpeakerSwitch? = null
         var audioRestoreDeferred = false
         var route: String? = null
         val remote: Int? get() = peer.selected
@@ -202,15 +203,22 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                 "setMuted", "setCameraEnabled", "switchCamera", "setSpeaker", "setVideoQuality", "renewToken" -> {
                     val s = current(call)
                     val rtc = checkNotNull(engine) { "RTC is not ready" }
+                    if (call.method == "setSpeaker") {
+                        val speaker = bool(call, "enabled")
+                        if (s.phoneState == PhoneCallState.RINGING || s.audioRestoreDeferred) {
+                            s.phoneAudio.speaker = speaker
+                            result.success(null)
+                        } else switchSpeaker(s, rtc, speaker, result)
+                        return
+                    }
                     checked(when (call.method) {
                         "setMuted" -> s.phoneAudio.setMuted(bool(call, "muted"),
                             s.phoneState == PhoneCallState.RINGING || s.audioRestoreDeferred,
-                            { rtc.enableLocalAudio(true) }, rtc::muteLocalAudioStream)
+                            { if (canRecoverAudio(s) && !systemMicMuted()) rtc.enableLocalAudio(true) else -1 },
+                            rtc::muteLocalAudioStream).also { if (it == 0) scheduleCaptureRecovery(s) }
                         "setCameraEnabled" -> setCamera(s, rtc, bool(call, "enabled"))
                         "switchCamera" -> if (hostStopped) throw IllegalStateException() else rtc.switchCamera()
                         "setVideoQuality" -> rtc.setVideoEncoderConfiguration(encoder(string(call, "quality")))
-                        "setSpeaker" -> s.phoneAudio.setSpeaker(bool(call, "enabled"),
-                            s.phoneState == PhoneCallState.RINGING, rtc::setEnableSpeakerphone)
                         else -> rtc.renewToken(string(call, "token").also { require(it.isNotBlank()) })
                     })
                     result.success(null)
@@ -566,13 +574,44 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                 emit(s, "mediaTrackState", mapOf("track" to "localVideo", "state" to state, "reason" to reason))
         }
         override fun onLocalAudioStateChanged(state: Int, reason: Int) = callback(s) {
-            s.phoneAudio.observeCapture(
-                failed = state == Constants.LOCAL_AUDIO_STREAM_STATE_FAILED ||
+            when {
+                reason == Constants.LOCAL_AUDIO_STREAM_REASON_DEVICE_NO_PERMISSION -> {
+                    cancelCaptureRetry(s)
+                    s.phoneAudio.stopRecovery()
+                }
+                state == Constants.LOCAL_AUDIO_STREAM_STATE_FAILED ||
                     reason == Constants.LOCAL_AUDIO_STREAM_REASON_DEVICE_BUSY ||
-                    reason == Constants.LOCAL_AUDIO_STREAM_REASON_INTERRUPTED,
-                recording = state == Constants.LOCAL_AUDIO_STREAM_STATE_RECORDING ||
-                    state == Constants.LOCAL_AUDIO_STREAM_STATE_ENCODING)
-            emit(s, "mediaTrackState", mapOf("track" to "localAudio", "state" to state, "reason" to reason))
+                    reason == Constants.LOCAL_AUDIO_STREAM_REASON_CAPTURE_FAILURE ||
+                    reason == Constants.LOCAL_AUDIO_STREAM_REASON_INTERRUPTED -> {
+                    if (!s.phoneAudio.captureFailed && s.backgroundCall.joined) verifySpeaker(s)
+                    s.phoneAudio.captureLost(SystemClock.elapsedRealtime())
+                    scheduleCaptureRecovery(s)
+                }
+                state == Constants.LOCAL_AUDIO_STREAM_STATE_ENCODING &&
+                    s.phoneAudio.captureFailed && canRecoverAudio(s) && !systemMicMuted() && s.phoneAudio.encoded() ->
+                    captureRecovered(s)
+            }
+            // STOPPED and RECORDING while restarting must not clear the warning.
+            if (s.phoneAudio.captureFailed && reason == Constants.LOCAL_AUDIO_STREAM_REASON_OK &&
+                state != Constants.LOCAL_AUDIO_STREAM_STATE_FAILED) return@callback
+            val observed = if (s.phoneAudio.captureFailed) Constants.LOCAL_AUDIO_STREAM_STATE_FAILED else state
+            emit(s, "mediaTrackState", mapOf("track" to "localAudio", "state" to observed, "reason" to reason))
+        }
+        override fun onLocalAudioStats(stats: LocalAudioStats) {
+            val rate = stats.sentSampleRate
+            val bitrate = stats.sentBitrate
+            val now = SystemClock.elapsedRealtime()
+            callback(s) {
+                if (s.phoneAudio.captureFailed && canRecoverAudio(s) && !systemMicMuted() &&
+                    s.phoneAudio.sentAudio(now, rate, bitrate)) {
+                    captureRecovered(s)
+                    // Equivalent active track observation when the SDK omitted a
+                    // second ENCODING callback. Preserve the source for diagnostics.
+                    emit(s, "mediaTrackState", mapOf("track" to "localAudio", "source" to "localAudioStats",
+                        "state" to Constants.LOCAL_AUDIO_STREAM_STATE_ENCODING,
+                        "reason" to Constants.LOCAL_AUDIO_STREAM_REASON_OK))
+                }
+            }
         }
         override fun onLocalVideoStats(source: Constants.VideoSourceType, stats: LocalVideoStats) = callback(s) {
             mediaDiagnostic(s, "localStats capture=${stats.captureFrameRate} encode=${stats.encoderOutputFrameRate} send=${stats.sentFrameRate} kbps=${stats.sentBitrate} loss=${stats.txPacketLossRate}")
@@ -586,6 +625,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         override fun onJoinChannelSuccess(channel: String?, uid: Int, elapsed: Int) = callback(s) {
             s.backgroundCall.joined = true
             prepareCallAudio(s.audio)
+            scheduleCaptureRecovery(s)
             if (!hostStopped && s.backgroundCall.videoDeferred) bindVideos(force = true)
             emit(s, "joined", mapOf("uid" to unsigned(uid)))
         }
@@ -639,8 +679,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                 Constants.AUDIO_ROUTE_BLUETOOTH_DEVICE_HFP, Constants.AUDIO_ROUTE_BLUETOOTH_DEVICE_A2DP -> "bluetooth"
                 else -> "other"
             }
-            s.route = route
-            emit(s, "audioRoute", mapOf("route" to route))
+            reportRoute(s, route)
+            s.speakerSwitch?.observed(route)
         }
         override fun onTokenPrivilegeWillExpire(token: String?) = callback(s) { emit(s, "tokenRequired") }
         override fun onRequestToken() = callback(s) { emit(s, "tokenRequired") }
@@ -671,6 +711,9 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         phoneBackgroundId = null
         clearBackgroundCheck()
         session = null // Invalidate before native teardown or callbacks.
+        cancelCaptureRetry(s)
+        s.phoneAudio.stopRecovery()
+        s.speakerSwitch?.cancel()
         s.audio.lease?.release()
         s.audio.lease = null
         finishPhoneWaiters(id)
@@ -835,7 +878,11 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
 
     private fun resumeDeferredPhoneAudio() {
         val s = session ?: return
-        if (!s.audioRestoreDeferred || !mayResumeAudio(s)) return
+        if (!mayResumeAudio(s)) return
+        if (!s.audioRestoreDeferred) {
+            scheduleCaptureRecovery(s)
+            return
+        }
         onPhoneState(s, phone.read())
         if (gate.isCurrent(s.ticket) && s.phoneState == PhoneCallState.IDLE && s.audioRestoreDeferred) {
             restoreAfterRing(s)
@@ -846,6 +893,11 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         check(Looper.myLooper() == Looper.getMainLooper())
         hostStopped = true
         val s = session
+        if (s != null) {
+            cancelCaptureRetry(s)
+            s.phoneAudio.suspendCapture()
+            s.speakerSwitch?.cancel()
+        }
         val audio = currentAudio
         if (audio != null && audio.mode.eligible(presentation)) {
             if (s != null) onPhoneState(s, phone.read()) else observePreflightState(audio.id, phone.read())
@@ -926,8 +978,9 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             return
         }
         if (state == PhoneCallState.RINGING) {
-            s.captureRecoveryGeneration++
-            s.phoneAudio.beginRing()
+            cancelCaptureRetry(s)
+            s.phoneAudio.suspendCapture()
+            s.speakerSwitch?.cancel()
             s.audioRestoreDeferred = false
             if (backgroundCheck != null && hostStopped) phoneBackgroundId = s.id
             clearBackgroundCheck()
@@ -955,27 +1008,93 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
 
     private fun restoreAfterRing(s: Session) {
         if (deferPhoneAudio(s)) return
-        val generation = ++s.captureRecoveryGeneration
-        val rtc = engine ?: return
-        fun recoverCapture() {
-            if (!gate.isCurrent(s.ticket) || generation != s.captureRecoveryGeneration ||
-                s.phoneState != PhoneCallState.IDLE || !mayResumeAudio(s) || phone.read().busy) return
-            val recovered = s.phoneAudio.restoreCapture {
-                rtc.enableLocalAudio(true).also { mediaDiagnostic(s, "phoneCaptureRecovery code=$it") }
-            }
-            if (!recovered) Log.w("CustomerRtc", "System phone microphone recovery pending")
-        }
-        recoverCapture()
+        cancelCaptureRetry(s)
+        recoverCapture(s)
         applyPhoneAudio(s, PhoneCallState.IDLE)
-        // The vendor can report a capture failure after Android has announced IDLE;
-        // device-busy capture can take about five seconds to become available again.
-        main.postDelayed({ recoverCapture() }, 500L)
-        main.postDelayed({
-            recoverCapture()
-            if (gate.isCurrent(s.ticket) && generation == s.captureRecoveryGeneration) {
-                s.phoneAudio.endRecoveryWindow()
+    }
+
+    private fun canRecoverAudio(s: Session): Boolean = gate.isCurrent(s.ticket) && s.backgroundCall.joined &&
+        !s.phoneState.busy && !s.audioRestoreDeferred && mayResumeAudio(s) && !phone.read().busy &&
+        (Build.VERSION.SDK_INT < 23 || context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED)
+
+    // The SDK owns AudioRecord. Other apps' recording configurations and
+    // silence alone cannot identify this session or authorize a restart.
+    private fun systemMicMuted() = try {
+        (context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMicrophoneMute != false
+    } catch (_: RuntimeException) { true }
+
+    private fun cancelCaptureRetry(s: Session) {
+        s.captureRetry?.let(main::removeCallbacks)
+        s.captureRetry = null
+    }
+
+    private fun scheduleCaptureRecovery(s: Session) {
+        val delay = s.phoneAudio.retryDelay(!hostStopped && !audioVisibility.stopped)
+        if (delay == null || !s.backgroundCall.joined || !mayResumeAudio(s) || s.phoneState.busy ||
+            s.audioRestoreDeferred || !gate.isCurrent(s.ticket)) {
+            cancelCaptureRetry(s)
+            return
+        }
+        if (s.captureRetry != null) return
+        s.captureRetry = Runnable {
+            s.captureRetry = null
+            recoverCapture(s)
+        }.also { main.postDelayed(it, delay) }
+    }
+
+    private fun recoverCapture(s: Session) {
+        if (!s.phoneAudio.captureFailed || !canRecoverAudio(s)) return
+        val rtc = engine ?: return
+        val foreground = !hostStopped && !audioVisibility.stopped
+        s.phoneAudio.restoreCapture(SystemClock.elapsedRealtime(), foreground,
+            { rtc.muteLocalAudioStream(false) }, systemMuted = systemMicMuted()) { enabled ->
+            rtc.enableLocalAudio(enabled).also { mediaDiagnostic(s, "captureRecovery enable=$enabled code=$it") }
+        }
+        scheduleCaptureRecovery(s)
+    }
+
+    private fun captureRecovered(s: Session) {
+        cancelCaptureRetry(s)
+        verifySpeaker(s)
+    }
+
+    // Check playout independently both at interruption and at recovery.
+    private fun verifySpeaker(s: Session) {
+        val rtc = engine ?: return
+        if (s.speakerSwitch == null) switchSpeaker(s, rtc, s.phoneAudio.speaker, null)
+    }
+
+    private fun reportRoute(s: Session, route: String) {
+        if (s.route == route) return
+        s.route = route
+        emit(s, "audioRoute", mapOf("route" to route))
+    }
+
+    private fun switchSpeaker(s: Session, rtc: RtcEngine, speaker: Boolean, result: MethodChannel.Result?) {
+        s.speakerSwitch?.cancel()
+        val request = SpeakerSwitch(speaker, {
+            gate.isCurrent(s.ticket) && !s.phoneState.busy && !s.audioRestoreDeferred &&
+                mayResumeAudio(s) && !phone.read().busy
+        }, {
+            if (hasExternalAudioOutput(s)) null else rtc.isSpeakerphoneEnabled.also {
+                reportRoute(s, if (it) "speaker" else "earpiece")
             }
-        }, 5200L)
+        }, rtc::setEnableSpeakerphone, { main.postDelayed(it, 400L) }) { code ->
+            s.speakerSwitch?.let(main::removeCallbacks)
+            s.speakerSwitch = null
+            if (code == 0) {
+                s.phoneAudio.speaker = speaker
+                result?.success(null)
+            } else {
+                result?.error("sdkError", "Audio route not confirmed",
+                    errorDetails("setSpeaker", "retryOperation", code))
+            }
+        }
+        s.speakerSwitch = request
+        // Explicit taps may select speaker even with a headset attached. Automatic
+        // restoration always checks the actual route before changing anything.
+        if (result == null) request.run() else request.start()
     }
 
     private fun applyPhoneAudio(s: Session, state: PhoneCallState, retry: Boolean = true) {
@@ -985,7 +1104,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         // Audio focus may still be moving to/from the system dialer. A transient SDK
         // failure here must not convert a declined phone call into an RTC hangup.
         val applied = s.phoneAudio.adjust(ringing, rtc::muteLocalAudioStream, rtc::adjustPlaybackSignalVolume,
-            { speaker -> hasExternalAudioOutput(s) || rtc.isSpeakerphoneEnabled == speaker }, rtc::setEnableSpeakerphone)
+            { speaker -> s.speakerSwitch != null || hasExternalAudioOutput(s) || rtc.isSpeakerphoneEnabled == speaker },
+            rtc::setEnableSpeakerphone)
         if (!applied) {
             if (retry) main.postDelayed({
                 if (gate.isCurrent(s.ticket) && s.phoneState == state) applyPhoneAudio(s, state, retry = false)
@@ -1003,7 +1123,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         return audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
             it.type in setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                 AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
+                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY,
+                AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI_EARC,
                 AudioDeviceInfo.TYPE_HEARING_AID, AudioDeviceInfo.TYPE_BLE_HEADSET,
                 AudioDeviceInfo.TYPE_BLE_SPEAKER)
         }

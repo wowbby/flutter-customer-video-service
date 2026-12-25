@@ -3,7 +3,7 @@ import { AbilityAware, AbilityPluginBinding, Any, FlutterManager, EventChannel, 
 import { abilityAccessCtrl, ApplicationStateChangeCallback, common, Permissions } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { audio } from '@kit.AudioKit';
-import { HostDelegate, HostSnapshot, CustomerRtcHost } from './HostPresentation';
+import { HostDelegate, HostSnapshot, CustomerRtcHost, monotonicMs } from './HostPresentation';
 import { CameraCapturerConfiguration, CaptureFormat, VideoEncoderConfiguration, VideoDimensions, ChannelMediaOptions, Constants, IRtcEngineEventHandler, LogConfig, RtcEngine,
   RtcEngineConfig, VideoCanvas } from '@shengwang/rtc-full';
 import { CustomerVideoFactory, CustomerVideoView, VideoViewOwner } from './CustomerViews';
@@ -43,6 +43,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   private expectedPeerUid: number = 0;
   private lastAudioRoute: string = '';
   private routeCheckEpoch: number = 0;
+  private routeTimer?: number;
   private phone: SystemCallMonitor = new SystemCallMonitor();
   private phoneEndedId: string = '';
   private pendingPhoneEnd: string = '';
@@ -59,6 +60,11 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     }
   };
   private captureInterrupted: boolean = false;
+  private captureCheck?: number;
+  private nextCaptureRetry: number = 0;
+  private sdkRestartAfter: number = 0;
+  private sdkRestarted: boolean = false;
+  private sdkStatsStarted: boolean = false;
   private userMuted: boolean = false;
   private userCamera: boolean = true;
   private previewStopped: boolean = false;
@@ -182,12 +188,34 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         }
       },
       onLocalAudioStateChanged: (state, reason) => {
-        if (this.microphone) { return; } // The SDK's own microphone is intentionally disabled.
-        if (this.current(id, generation)) {
-          this.captureInterrupted = reason === Constants.LocalAudioStreamReason.INTERRUPTED ||
-            reason === Constants.LocalAudioStreamReason.DEVICE_BUSY;
+        if (!this.current(id, generation) || this.microphone) { return; }
+        if (reason === Constants.LocalAudioStreamReason.INTERRUPTED ||
+            reason === Constants.LocalAudioStreamReason.DEVICE_BUSY ||
+            reason === Constants.LocalAudioStreamReason.CAPTURE_FAILURE) {
+          this.captureInterrupted = true;
+          this.sdkStatsStarted = false;
+          this.watchCapture(id, generation);
+        } else if (reason === Constants.LocalAudioStreamReason.DEVICE_NO_PERMISSION ||
+            (reason === Constants.LocalAudioStreamReason.OK && state === Constants.LocalAudioStreamState.ENCODING &&
+            !this.phoneRang && !this.audioRestorePending && !this.userMuted)) {
+          this.clearCaptureCheck();
+        } else if (this.captureInterrupted && reason === Constants.LocalAudioStreamReason.OK) {
+          // STOPPED and RECORDING can both be transient callbacks of enableLocalAudio.
+          return;
         }
-        this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([['track', 'localAudio'], ['state', state], ['reason', reason]]));
+        const observed = this.captureInterrupted ? Constants.LocalAudioStreamState.FAILED : state;
+        this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([['track', 'localAudio'], ['state', observed], ['reason', reason]]));
+      },
+      onLocalAudioStats: stats => {
+        if (!this.current(id, generation) || this.microphone || !this.captureInterrupted ||
+            this.userMuted || this.phoneRang || this.audioRestorePending) { return; }
+        // The first sample can include pre-interruption packets. Only a full
+        // subsequent interval with traffic is positive evidence, never the inverse.
+        if (!this.sdkStatsStarted) { this.sdkStatsStarted = true; return; }
+        if (Number.isFinite(stats.sentBitrate) && stats.sentBitrate > 0) {
+          this.clearCaptureCheck();
+          this.reportMicrophone(id, generation);
+        }
       },
       onRemoteVideoStateChanged: (uid, state, reason) => {
         if (uid !== 0 && this.remoteUid === uid) {
@@ -212,7 +240,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           }
           this.microphone.connected();
           this.voiceTask?.connected();
-          this.reportMicrophone(id, generation);
+          this.watchCapture(id, generation);
         }
         this.rtcEvent(id, generation, 'joined', new Map<string, Object>([['uid', uid]]));
       },
@@ -307,10 +335,14 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       !this.host.isBackground && !this.audioAppBackground && !this.phoneRang && this.authorized(context),
       () => {
         if (!this.current(id, generation)) { return; }
-        this.captureInterrupted = true;
-        this.audioRestorePending = true;
-        this.resumePhoneAudio();
-      }, () => this.captureFailed(id, generation));
+        if (!this.engine) { this.watchCapture(id, generation); }
+        this.noteCaptureLoss(id, generation);
+      }, () => {
+        if (!this.current(id, generation)) { return; }
+        this.captureInterrupted = false;
+        this.nextCaptureRetry = 0;
+        this.reportMicrophone(id, generation);
+      });
     this.microphone = mic;
     mic.hold(this.userMuted);
     mic.ready().then(running => {
@@ -321,9 +353,82 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     });
   }
   private reportMicrophone(id: string, generation: number): void {
-    if (this.engine && this.microphone?.running) {
+    if (this.engine && (!this.microphone || this.microphone.running)) {
       this.rtcEvent(id, generation, 'mediaTrackState',
         new Map<string, Object>([['track', 'localAudio'], ['state', Constants.LocalAudioStreamState.RECORDING], ['reason', 0]]));
+    }
+  }
+  private noteCaptureLoss(id: string, generation: number): void {
+    if (!this.engine || this.captureInterrupted) { return; }
+    this.captureInterrupted = true;
+    this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([
+      ['track', 'localAudio'], ['state', Constants.LocalAudioStreamState.FAILED],
+      ['reason', Constants.LocalAudioStreamReason.INTERRUPTED]]));
+  }
+  private clearCaptureCheck(): void {
+    if (this.captureCheck !== undefined) { clearInterval(this.captureCheck); }
+    this.captureCheck = undefined;
+    this.captureInterrupted = false;
+    this.nextCaptureRetry = 0;
+    this.sdkRestarted = false;
+    this.resetSdkObservation();
+  }
+  private resetSdkObservation(): void {
+    this.sdkRestartAfter = 0;
+    this.sdkStatsStarted = false;
+  }
+  private watchCapture(id: string, generation: number): void {
+    if (this.captureCheck !== undefined) { return; }
+    this.captureCheck = setInterval(() => {
+      if (!this.current(id, generation)) { return; }
+      // Background retention permits resuming a stopped, granted capturer only.
+      if ((this.audioAppBackground || this.host.isBackground) &&
+          (!this.microphone || this.microphone.running || !this.canRestorePhoneAudio(id))) { return; }
+      if (!this.engine && !this.restoringCapture && this.microphone?.running &&
+          !this.microphone.suspended && !this.microphone.stalled) {
+        this.clearCaptureCheck();
+        return;
+      }
+      this.recoverCapture(id, generation);
+    }, 1000);
+  }
+  private canResumeCapture(id: string, generation: number): boolean {
+    return this.current(id, generation) && !this.phoneRang && !this.audioRestorePending &&
+      !this.userMuted && this.canRestorePhoneAudio(id) && !this.protectsPhoneBackground(id);
+  }
+  private recoverCapture(id: string, generation: number): void {
+    const mic = this.microphone;
+    const engine = this.engine;
+    if (this.restoringCapture || this.userMuted || this.phoneRang || this.audioRestorePending) { return; }
+    if (mic ? mic.suspended || (mic.running && !mic.stalled) : !engine || !this.captureInterrupted) { return; }
+    const now = monotonicMs();
+    if (now < this.nextCaptureRetry || !this.canResumeCapture(id, generation)) { return; }
+    // Repeated interruption callbacks do not extend or reset the retry window.
+    const repeat = this.nextCaptureRetry > 0;
+    this.nextCaptureRetry = now + (repeat ? 6000 : 3000);
+    if (mic) {
+      this.noteCaptureLoss(id, generation);
+      this.restoringCapture = true;
+      mic.resume(() => this.canResumeCapture(id, generation),
+        () => !!this.context && !this.host.isBackground && !this.audioAppBackground && this.authorized(this.context))
+        .then(running => {
+          if (!this.current(id, generation) || this.microphone !== mic) { return; }
+          this.restoringCapture = false;
+          if (!running && this.host.isBackground && !this.phoneRang && !this.userMuted) { this.host.audioTaskLost(id); }
+        });
+    } else if (engine) {
+      // Only cycle capture once after an accepted command and multiple stats
+      // intervals without recovery. Contention alone must not cycle the device.
+      if (!this.sdkRestarted && this.sdkRestartAfter > 0 && now >= this.sdkRestartAfter) {
+        this.sdkRestarted = true;
+        this.sdkStatsStarted = false;
+        try { engine.enableLocalAudio(false); } catch (_) {}
+      }
+      try {
+        if (engine.enableLocalAudio(true) === 0 && this.captureInterrupted && !this.sdkRestartAfter) {
+          this.sdkRestartAfter = now + 6000;
+        }
+      } catch (_) {} // Keep the interruption pending until a recording callback.
     }
   }
   private captureFailed(id: string, generation: number): void {
@@ -455,7 +560,8 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         else { this.phone.stop(); }
       }
     } else if (state === 'ringing') {
-      ++this.routeCheckEpoch;
+      this.cancelRouteCheck();
+      this.resetSdkObservation();
       this.phoneRang = true;
       if (this.session === id && this.pending) {
         this.stopSession('system_call_busy').catch(() => {});
@@ -500,50 +606,23 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     }
     if (mic) {
       const muted = ringing || this.userMuted;
-      mic.hold(muted || !mic.running);
+      mic.hold(muted);
       this.voiceTask?.updateMuted(muted);
-      if (!ringing && !mic.running && !this.restoringCapture) {
-        this.restoringCapture = true;
-        mic.resume().then(restored => {
-          if (!this.current(id, generation) || this.microphone !== mic) { return; }
-          this.restoringCapture = false;
-          if (this.phoneRang) { return; }
-          if (restored) {
-            this.captureInterrupted = false;
-            mic.hold(this.userMuted);
-            this.reportMicrophone(id, generation);
-          } else if (retries > 0) {
-            setTimeout(() => this.applyPhoneAudio(id, generation, false, retries - 1), 400);
-          } else if (this.host.isBackground) {
-            this.host.audioTaskLost(id);
-          } else if (this.engine) {
-            this.captureFailed(id, generation);
-          }
-        });
-      }
     }
-    if (!engine) { return; }
+    if (!ringing) { this.recoverCapture(id, generation); }
+    if (!engine || !this.current(id, generation) || this.phoneRang !== ringing) { return; }
     // Focus can return just after the phone's idle event. Never open capture
     // for a muted user, or override a connected headset during a route change.
     let retry = false;
     try {
-      if (!mic && !ringing && this.captureInterrupted && !this.userMuted) {
-        if (engine.enableLocalAudio(true) === 0) { this.captureInterrupted = false; }
-        else { retry = true; }
-      }
       if (engine.muteLocalAudioStream(ringing || this.userMuted) !== 0) { retry = true; }
       else { this.voiceTask?.updateMuted(ringing || this.userMuted); }
     } catch (_) { retry = true; }
     try { if (engine.adjustPlaybackSignalVolume(ringing ? 0 : 100) !== 0) { retry = true; } }
     catch (_) { retry = true; }
-    if (!ringing) { this.reportAudioRoute(id, generation); }
-    if (!ringing && ((this.lastAudioRoute === 'speaker' && !this.userSpeaker) ||
-        (this.lastAudioRoute === 'earpiece' && this.userSpeaker))) {
+    if (!ringing && this.reportAudioRoute(id, generation)) {
       try {
-        const devices = audio.getAudioManager().getRoutingManager().getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
-        const builtInOnly = devices.length > 0 && devices.every(device =>
-          device.deviceType === audio.DeviceType.SPEAKER || device.deviceType === audio.DeviceType.EARPIECE);
-        if (builtInOnly && engine.setEnableSpeakerphone(this.userSpeaker) !== 0) { retry = true; }
+        if (this.builtInOnly() && engine.setEnableSpeakerphone(this.userSpeaker) !== 0) { retry = true; }
       } catch (_) { retry = true; }
     }
     if (retry && retries > 0) {
@@ -565,20 +644,38 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   private currentRouteCheck(id: string, generation: number, epoch: number): boolean {
     return this.current(id, generation) && epoch === this.routeCheckEpoch && !this.phoneRang && !this.audioRestorePending;
   }
-  // Agora returns before the OS necessarily switches output. Observe, never reapply,
-  // at approximately 0, 40, 120 and 280 ms. Periodic stats remain the fallback.
+  private cancelRouteCheck(): void {
+    ++this.routeCheckEpoch;
+    if (this.routeTimer !== undefined) { clearTimeout(this.routeTimer); }
+    this.routeTimer = undefined;
+  }
+  private builtInOnly(): boolean {
+    try {
+      const devices = audio.getAudioManager().getRoutingManager().getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
+      return devices.length > 0 && devices.every(device =>
+        device.deviceType === audio.DeviceType.SPEAKER || device.deviceType === audio.DeviceType.EARPIECE);
+    } catch (_) { return false; }
+  }
+  // Observe at 0, 40, 120 and 280 ms. Retry once only for a confirmed built-in
+  // mismatch, then check the device again. Periodic stats remain the fallback.
   private async refreshSpeakerRoute(id: string, generation: number, epoch: number, attempt: number = 0): Promise<void> {
     if (!this.currentRouteCheck(id, generation, epoch)) { return; }
     try {
       const sample = await audio.getAudioManager().getStreamManager().getCurrentAudioRendererInfoArray();
       if (!this.currentRouteCheck(id, generation, epoch)) { return; }
-      this.reportAudioRoute(id, generation, sample);
-      if (epoch === this.routeCheckEpoch && attempt < 3) {
-        setTimeout(() => { this.refreshSpeakerRoute(id, generation, epoch, attempt + 1); }, 40 << attempt);
+      const mismatch = this.reportAudioRoute(id, generation, sample);
+      if (epoch !== this.routeCheckEpoch || attempt >= 4) { return; }
+      if (attempt === 3) {
+        if (!mismatch || this.host.isBackground || this.audioAppBackground ||
+            !this.builtInOnly() || this.protectsPhoneBackground(id)) { return; }
+        if (this.engine?.setEnableSpeakerphone(this.userSpeaker) !== 0) { return; }
       }
+      this.routeTimer = setTimeout(() => {
+        this.refreshSpeakerRoute(id, generation, epoch, attempt + 1);
+      }, 40 << attempt);
     } catch (_) {} // AudioKit observation is optional, independent of the SDK command result.
   }
-  private reportAudioRoute(id: string, generation: number, sample?: audio.AudioRendererChangeInfoArray): void {
+  private reportAudioRoute(id: string, generation: number, sample?: audio.AudioRendererChangeInfoArray): boolean {
     // This HAR has no routing delegate. Query the OS's current communication renderers;
     // report a route only when their output device is unambiguous.
     try {
@@ -605,19 +702,20 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       }
       if (!route) { route = 'other'; }
       // The renderer can disappear briefly or list both outputs while switching.
-      if (sample && route === 'other') { return; }
+      if (route === 'other') { return false; }
       // A periodic sample can also confirm the switch or detect a headset
       // before an older async read returns. Invalidate any outstanding probes.
       if (route === (this.userSpeaker ? 'speaker' : 'earpiece') || route === 'wired' || route === 'bluetooth') {
-        ++this.routeCheckEpoch;
+        this.cancelRouteCheck();
       }
       if (route !== this.lastAudioRoute) {
         this.lastAudioRoute = route;
         this.rtcEvent(id, generation, 'audioRoute', new Map<string, Object>([['route', route]]));
       }
+      return route === (this.userSpeaker ? 'earpiece' : 'speaker');
     } catch (_) {
       // Route introspection is optional on older OS versions.
-      if (!sample) { this.lastAudioRoute = ''; }
+      return false;
     }
   }
   private encoder(quality: string): VideoEncoderConfiguration {
@@ -714,10 +812,11 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         case 'setMuted': {
           const muted = this.booleanArgument(call, 'muted');
           const held = this.phoneRang || this.audioRestorePending;
-          if (!this.microphone && !muted && this.captureInterrupted && !held) { this.check(engine.enableLocalAudio(true)); }
           this.check(engine.muteLocalAudioStream(held || muted));
-          this.microphone?.hold(held || muted || !this.microphone.running);
+          this.microphone?.hold(held || muted);
           this.userMuted = muted;
+          if (muted) { this.resetSdkObservation(); }
+          if (!held && !muted) { this.recoverCapture(id, this.generation); }
           this.voiceTask?.updateMuted(held || muted);
           break;
         }
@@ -733,9 +832,10 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         case 'setSpeaker': {
           const speaker = this.booleanArgument(call, 'enabled');
           const held = this.phoneRang || this.audioRestorePending;
+          this.cancelRouteCheck();
           if (!held) { this.check(engine.setEnableSpeakerphone(speaker)); }
           this.userSpeaker = speaker;
-          if (!held) { this.refreshSpeakerRoute(id, this.generation, ++this.routeCheckEpoch); }
+          if (!held) { this.refreshSpeakerRoute(id, this.generation, this.routeCheckEpoch); }
           break;
         }
         case 'renewToken': {
@@ -832,6 +932,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           await mic.close();
           if (!this.current(id, generation)) { return; }
           this.microphone = undefined;
+          this.clearCaptureCheck();
         }
         granted = this.authorized(context);
       } else {
@@ -915,6 +1016,8 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     if (id === this.phone.sessionId) { this.phone.stop(); }
     ++this.generation;
     this.session = null;
+    this.clearCaptureCheck();
+    this.cancelRouteCheck();
     this.pendingAudioVisibility = '';
     this.audioRestorePending = false;
     this.pending?.error(pendingCode, 'Join was cancelled.', null);
