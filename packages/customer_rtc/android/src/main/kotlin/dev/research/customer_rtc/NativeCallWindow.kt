@@ -8,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.OrientationEventListener
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
@@ -39,10 +40,7 @@ internal class NativeCallWindow(
     }
     private fun avatar() = ImageView(context).apply {
         setImageResource(R.drawable.service_avatar)
-        scaleType = ImageView.ScaleType.CENTER_CROP
-        // The exported asset includes a transparent margin and the original shadow.
-        scaleX = 1.295f
-        scaleY = 1.295f
+        scaleType = ImageView.ScaleType.FIT_CENTER
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private fun cardAvatar() = avatar().apply {
@@ -50,10 +48,19 @@ internal class NativeCallWindow(
         scaleX = 259f / 180f
         scaleY = scaleX
     }
-    private val panel = FrameLayout(context).apply {
+    private val panel: FrameLayout = object : FrameLayout(context) {
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            observeGrip(visibility == VISIBLE)
+        }
+
+        override fun onDetachedFromWindow() {
+            observeGrip(false)
+            super.onDetachedFromWindow()
+        }
+    }.apply {
         isClickable = true
         clipToOutline = true
-        elevation = dp(12).toFloat()
     }
     private val controls = FrameLayout(context)
     private var appliedInsets: WindowInsets? = null
@@ -66,6 +73,54 @@ internal class NativeCallWindow(
     }
     private val localFrame = videoFrame(local)
     private val remoteFrame = videoFrame(remote)
+    private var previewShape: VideoShape? = null
+    private var peerShape: VideoShape? = null
+
+    private var uprightAngle = 0
+    private var gripListener: OrientationEventListener? = null
+
+    private fun observeGrip(visible: Boolean) {
+        if (!visible || sessionId == null || mini || state["showsCallSurface"] != true ||
+            state["probe"] == true || state["phase"] == "ending") {
+            gripListener?.disable()
+            gripListener = null
+            return
+        }
+        if (gripListener != null) return
+        val listener = object : OrientationEventListener(context) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (this !== gripListener) return
+                val next = uprightPeerAngle(orientation, root.display?.rotation ?: 0, uprightAngle)
+                if (next == uprightAngle) return
+                uprightAngle = next
+                layout()
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            gripListener = listener
+            listener.enable()
+        }
+    }
+
+    fun updateVideoLayout(id: String, preview: VideoShape?, peer: VideoShape?) {
+        if (sessionId != id || (previewShape == preview && peerShape == peer)) return
+        previewShape = preview
+        peerShape = peer
+        layout()
+    }
+
+    private fun placeTexture(texture: TextureView, shape: VideoShape, width: Int, height: Int, angle: Int) {
+        // A resized TextureView can present the previous buffer stretched for a frame.
+        // Keep the backing surface stable on swaps. The parent clips the uniformly scaled view.
+        if (texture.layoutParams.width != shape.width || texture.layoutParams.height != shape.height) {
+            texture.layoutParams = FrameLayout.LayoutParams(shape.width, shape.height, Gravity.CENTER)
+        }
+        val scale = shape.coverScale(width, height, angle)
+        texture.rotation = angle.toFloat()
+        texture.scaleX = scale
+        texture.scaleY = scale
+    }
+
     private val waitBackdrop = ImageView(context).apply {
         setImageResource(R.drawable.call_wait_background)
         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -80,10 +135,15 @@ internal class NativeCallWindow(
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
     private val servicePortrait = cardAvatar()
+    // Rotate around the optical center, including the asset's transparent padding.
+    private val portraitAxis = FrameLayout(context).apply {
+        clipChildren = false
+        addView(servicePortrait, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
+    }
     private val avatarCard = FrameLayout(context).apply {
         background = answeredCardBody(20f)
         clipToOutline = true
-        addView(servicePortrait, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER))
+        addView(portraitAxis, FrameLayout.LayoutParams(-1, -1))
     }
     private val localAvatar = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -131,17 +191,12 @@ internal class NativeCallWindow(
         clipToOutline = true
         setOnClickListener { if (!mini && state["canSwapVideo"] == true) emit("swapVideo") }
     }
-    private val cardTime = label(14f).apply {
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        setBackgroundColor(0x6609403D)
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    }
     private val waiting = LinearLayout(context).apply {
         clipChildren = false
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
     }
-    private val waitingText = label(13f)
+    private val waitingText = label(15f)
     private val compactAvatar = cardAvatar()
     private fun cardGradient(top: Int, bottom: Int, radius: Float) =
         GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(top, bottom)).apply {
@@ -199,7 +254,7 @@ internal class NativeCallWindow(
             if (callMini) {
                 compactClock.text = text
                 compactCard.contentDescription = "通话时长 ${text}，恢复全屏"
-            } else cardTime.text = text
+            }
             if (frozenDurationMs == null) panel.postDelayed(this, 1000L - elapsed % 1000L)
         }
     }
@@ -227,6 +282,8 @@ internal class NativeCallWindow(
         setOnClickListener { emit(if (mini) "restore" else "minimize") }
     }
     private val clock = label(17f).apply {
+        includeFontPadding = false
+        isSingleLine = true
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val networkToast = label(14f).apply {
@@ -252,14 +309,38 @@ internal class NativeCallWindow(
         root.addView(networkToast, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         root.postDelayed(dismissNetworkToast, 3000)
     }
-    private val timerCaption = label(13f).apply { text = "通话时长" }
+    private val cameraToast = label(14f).apply {
+        text = "摄像头已关闭，无法翻转"
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        background = rounded(0xE62A2C2D.toInt(), dp(10).toFloat())
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+    }
+    private val hideCameraToast = Runnable { controls.removeView(cameraToast) }
+    private fun dismissCameraToast() {
+        controls.removeCallbacks(hideCameraToast)
+        controls.removeView(cameraToast)
+    }
+    private fun onFlip() {
+        if (mini || state["canControl"] != true || state["phase"] == "ending") return
+        if (state["cameraEnabled"] != false) {
+            emit("switchCamera")
+        } else if (cameraToast.parent == null) {
+            controls.addView(cameraToast, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            controls.postDelayed(hideCameraToast, 2000L)
+        }
+    }
+    private val timerCaption = label(13f).apply {
+        text = "通话时长"
+        includeFontPadding = false
+        isSingleLine = true
+    }
     private val clockStack = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         gravity = Gravity.CENTER
-        addView(clock)
-        addView(timerCaption)
+        addView(clock, LinearLayout.LayoutParams(-1, dp(24)))
+        addView(timerCaption, LinearLayout.LayoutParams(-1, dp(24)).apply { topMargin = dp(2) })
     }
-    private val qualityLabel = label(15f)
+    private val qualityLabel = label(15f).apply { includeFontPadding = false }
     private val quality = LinearLayout(context).apply {
         gravity = Gravity.CENTER
         orientation = LinearLayout.HORIZONTAL
@@ -287,7 +368,9 @@ internal class NativeCallWindow(
     private val speaker = button(R.drawable.call_speaker, "toggleSpeaker")
     private val camera = button(R.drawable.call_camera, "toggleCamera")
     private val turn = button(R.drawable.call_rotate, "toggleOrientation")
-    private val flip = button(R.drawable.call_flip, "switchCamera")
+    private val flip = NativeCallButton(context, R.drawable.call_flip).apply {
+        setOnClickListener { onFlip() }
+    }
     private val end = button(R.drawable.call_end, "hangup")
     private val buttons = listOf(mic, speaker, camera, turn, end, flip)
     private val selectedQualityFont = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
@@ -295,13 +378,20 @@ internal class NativeCallWindow(
     private val sd = qualityItem("标清", "setQualitySd")
     private val hd = qualityItem("高清", "setQualityHd")
     private val qualityMenu = ScrollView(context).apply {
-        background = rounded(Color.WHITE, dp(16).toFloat())
+        background = rounded(Color.WHITE, dp(20).toFloat())
         clipToOutline = true
         elevation = dp(4).toFloat()
-        addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(sd, LinearLayout.LayoutParams(-1, dp(48)))
-            addView(hd, LinearLayout.LayoutParams(-1, dp(48)))
+        addView(FrameLayout(context).apply {
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(sd, LinearLayout.LayoutParams(-1, dp(53)))
+                addView(hd, LinearLayout.LayoutParams(-1, dp(53)))
+            })
+            val thickness = (resources.displayMetrics.density * .5f).roundToInt().coerceAtLeast(1)
+            addView(View(context).apply { setBackgroundColor(0x12000000) },
+                FrameLayout.LayoutParams(-1, thickness, Gravity.CENTER_VERTICAL).apply {
+                    setMargins(dp(20), 0, dp(20), 0)
+                })
         })
     }
     private val menuCover: FrameLayout = FrameLayout(context).apply {
@@ -366,9 +456,6 @@ internal class NativeCallWindow(
             })
         }
         media.setOnClickListener { if (mini) emit("restore") }
-        cardOverlay.addView(cardTime, FrameLayout.LayoutParams(-1, dp(28), Gravity.BOTTOM).apply {
-            setMargins(cardStroke, 0, cardStroke, cardStroke)
-        })
         listOf(localFrame, remoteFrame, blankMain, avatarCard, localPaused, cardOverlay).forEach { media.addView(it) }
         waiting.addView(avatar(), LinearLayout.LayoutParams(dp(100), dp(100)))
         waiting.addView(waitingText, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
@@ -399,7 +486,7 @@ internal class NativeCallWindow(
 
     private fun emit(command: String) { sessionId?.let { action(it, command) } }
 
-    private fun qualityItem(label: String, command: String): TextView = label(14f).apply {
+    private fun qualityItem(label: String, command: String): TextView = label(15f).apply {
         text = label
         isFocusable = true
         setOnClickListener {
@@ -439,6 +526,11 @@ internal class NativeCallWindow(
             return
         }
         if (sessionId != id) {
+            uprightAngle = 0
+            panel.rotation = 0f
+            previewShape = null
+            peerShape = null
+            dismissCameraToast()
             updateNetworkToast(0, false)
             updateLocalAvatar(null)
             x = null
@@ -452,6 +544,7 @@ internal class NativeCallWindow(
         state = snapshot
         mini = state["mode"] != "full"
         if (!mini) dragTarget = null
+        if (mini || state["cameraEnabled"] != false || state["phase"] == "ending") dismissCameraToast()
         val durationMs = (state["connectedDurationMs"] as? Number)?.toLong()
         // After the seat answers, all visible clocks use the same business duration.
         val duration = (durationMs ?: (state["miniElapsedMs"] as? Number)?.toLong())?.coerceAtLeast(0)
@@ -463,13 +556,13 @@ internal class NativeCallWindow(
         val frozen = if (state["phase"] == "ending") callBase?.let { receivedAtMs - it } else null
         miniStyle = resolveMiniStyle(callBase != null)
         if (panel.parent == null) root.addView(panel)
+        observeGrip(panel.isAttachedToWindow && panel.windowVisibility == View.VISIBLE)
         updateLocalAvatar(state["localAvatarPath"] as? String)
         val mask = if (state["phase"] == "ending") 0 else
             (if (state["localWeak"] == true) 1 else 0) or (if (state["remoteWeak"] == true) 2 else 0)
         updateNetworkToast(mask, announceWeak)
         layout()
-        val fullCard = !mini && state["probe"] != true && state["showsCallSurface"] == true
-        updateClock(if (callMini || fullCard || (!mini && durationMs != null)) callBase else null, frozen)
+        updateClock(if (callMini || (!mini && durationMs != null)) callBase else null, frozen)
     }
 
     private fun drag(view: View, event: MotionEvent): Boolean {
@@ -557,7 +650,7 @@ internal class NativeCallWindow(
         if (panel.layoutParams.width != w || panel.layoutParams.height != h) {
             panel.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.LEFT or Gravity.TOP)
         }
-        panel.rotation = if (rotated) 90f else 0f
+        panel.rotation = if (rotated) landscapeTurn(uprightAngle, panel.rotation.toInt()).toFloat() else 0f
         if (mini) {
             val room = usableW - w
             val dockInset = if (compactMini) min(dp(16), room / 2) else 0
@@ -603,7 +696,8 @@ internal class NativeCallWindow(
         val (w, h) = placePanel(insets)
         val safe = when {
             mini -> Rect()
-            state["rotated"] == true -> Rect(insets.top, insets.right, insets.bottom, insets.left)
+            panel.rotation < 0 -> Rect(insets.bottom, insets.left, insets.top, insets.right)
+            panel.rotation > 0 -> Rect(insets.top, insets.right, insets.bottom, insets.left)
             else -> insets
         }
         val controlsW = (w - safe.left - safe.right).coerceAtLeast(0)
@@ -641,6 +735,16 @@ internal class NativeCallWindow(
         val cardX = (w - safe.right - cardWidth - dp(if (mini) 4 else 16)).coerceAtLeast(safe.left)
         val cardY = if (mini) 0 else cardTop().coerceIn(safe.top, (h - safe.bottom - cardHeight).coerceAtLeast(safe.top))
         sub.place(cardX, cardY, cardWidth, cardHeight)
+        // The camera is a viewfinder. Cancel only our panel transform, including
+        // before the first frame and after swaps. Only the peer follows gravity.
+        val previewTurn = -panel.rotation.toInt()
+        val localFallback = if (root.width > root.height) VideoShape(1280, 720) else VideoShape(720, 1280)
+        placeTexture(local, previewShape ?: localFallback, if (mainLocal) w else cardWidth,
+            if (mainLocal) mediaHeight else cardHeight, previewTurn)
+        val peerTurn = if (mini) 0 else uprightAngle + previewTurn
+        portraitAxis.rotation = peerTurn.toFloat()
+        placeTexture(remote, peerShape ?: localFallback, if (mainLocal) cardWidth else w,
+            if (mainLocal) cardHeight else mediaHeight, peerTurn)
         val mainFallback = if (mainLocal) localPaused else avatarCard
         val subFallback = if (mainLocal) avatarCard else localPaused
         if (cameraOffBackdrop.parent !== mainFallback) {
@@ -652,10 +756,7 @@ internal class NativeCallWindow(
         subFallback.place(cardX, cardY, cardWidth, cardHeight)
         val diameter = if (mainLocal) minOf(dp(100), w, mediaHeight) else minOf(dp(58), cardWidth, cardHeight)
         val avatarParams = localAvatar.layoutParams as FrameLayout.LayoutParams
-        // The inset portrait is centered above the duration footer.
-        val portraitOffset = if (mainLocal) 0 else (cardHeight * 22 / 150)
-        if (avatarParams.width != diameter || avatarParams.bottomMargin != portraitOffset) {
-            avatarParams.bottomMargin = portraitOffset
+        if (avatarParams.width != diameter) {
             avatarParams.width = diameter
             avatarParams.height = diameter
             localAvatar.layoutParams = avatarParams
@@ -674,10 +775,6 @@ internal class NativeCallWindow(
         cardOverlay.contentDescription = if (!canSwap) null else if (mainLocal)
             "切换到对方主画面" else "切换到本机主画面"
         localPaused.importantForAccessibility = if (!mainLocal && canSwap)
-            View.IMPORTANT_FOR_ACCESSIBILITY_NO else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
-        cardTime.show(state["miniElapsedMs"] is Number || state["connectedDurationMs"] is Number ||
-            ("miniElapsedMs" !in state && legacyPeerBase != null))
-        cardTime.importantForAccessibility = if (canSwap || state["connectedDurationMs"] is Number)
             View.IMPORTANT_FOR_ACCESSIBILITY_NO else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         sub.clipToOutline = true
         main.clipToOutline = false
@@ -720,28 +817,42 @@ internal class NativeCallWindow(
         waitBackdrop.place(0, 0, w, h)
         waiting.show(fullWait)
         waitingText.text = state["queueLabel"] as? String ?: "等待坐席接听，请稍等…"
-        val groupWidth = min(controlsW, dp(188))
+        val groupWidth = min((controlsW - dp(24)).coerceAtLeast(0), dp(216))
         val waitTop = if (controlsH < dp(440)) dp(40) else ((h * 250f / 812) - safe.top).toInt().coerceAtLeast(dp(50))
         val avatarSide = min(dp(100), controlsH / 5)
         val avatarView = waiting.getChildAt(0)
-        if (avatarView.layoutParams.width != avatarSide) avatarView.layoutParams = LinearLayout.LayoutParams(avatarSide, avatarSide)
-        waiting.place((controlsW - groupWidth) / 2, waitTop, groupWidth, min(controlsH - waitTop, avatarSide + dp(84)))
+        // Include the PNG's transparent padding in measurement instead of scaling beyond bounds.
+        val imageSide = (avatarSide * 259f / 200f).roundToInt()
+        val overflow = (imageSide - avatarSide) / 2
+        if (avatarView.layoutParams.width != imageSide) {
+            avatarView.layoutParams = LinearLayout.LayoutParams(imageSide, imageSide)
+            waitingText.layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = (dp(20) - overflow).coerceAtLeast(0)
+            }
+        }
+        val imageTop = waitTop - overflow
+        // Leave room for wrapped queue text at the user's font scale.
+        waiting.place((controlsW - groupWidth) / 2, imageTop, groupWidth, controlsH - imageTop)
         mode.setImageResource(if (fullWait) R.drawable.call_minimize_wait else R.drawable.call_minimize)
         mode.show(!mini)
         mode.contentDescription = "缩小"
-        mode.place(dp(4), dp(4), dp(48), dp(48))
+        // One center for icon, time digits and quality. The caption sits below that row.
+        val preferredCenter = if (controlsH < dp(400)) dp(24) else dp(66) - safe.top
+        val centerY = headerCenter(preferredCenter, dp(24), dp(28), cardY - safe.top)
+        mode.place(if (fullWait) dp(4) else dp(3), if (fullWait) dp(4) else centerY - dp(24), dp(48), dp(48))
         val timed = state["connectedDurationMs"] != null
         clockStack.show(fullCall && timed)
-        clockStack.place((controlsW - dp(169)) / 2, (dp(54) - safe.top).coerceAtLeast(0), dp(169), dp(50))
+        // The portrait in the media layer is centered on the full panel, not its asymmetric insets.
+        val centerX = w / 2 - safe.left
+        val clockWidth = min(dp(169), 2 * min(centerX - dp(51), controlsW - dp(92) - centerX).coerceAtLeast(0))
+        clockStack.place(centerX - clockWidth / 2, centerY - dp(12), clockWidth, dp(24) * 2 + dp(2))
         val qualityEnabled = fullCall && !probe && controlsReady
         quality.show(fullCall && !probe)
         quality.isEnabled = qualityEnabled
         quality.alpha = if (qualityEnabled) 1f else .5f
         qualityLabel.text = when (state["quality"]) { "hd" -> "高清"; "sd" -> "标清"; else -> "清晰度" }
         quality.contentDescription = "清晰度，" + qualityLabel.text
-        val headerTop = if (controlsH < dp(400)) 0 else (dp(44) - safe.top).coerceAtLeast(0)
-        val headerHeight = min(dp(60), controlsH / 3)
-        quality.place((controlsW - dp(92)).coerceAtLeast(0), headerTop, dp(88), min(dp(44), headerHeight))
+        quality.place((controlsW - dp(92)).coerceAtLeast(0), centerY - dp(22), dp(88), dp(44))
         sd.isSelected = state["quality"] == "sd"
         hd.isSelected = state["quality"] == "hd"
         listOf(sd, hd).forEach { item ->
@@ -751,20 +862,21 @@ internal class NativeCallWindow(
         if (!qualityEnabled) menuCover.show(false)
         menuCover.place(0, 0, controlsW, controlsH)
         val menuWidth = min(dp(120), (controlsW - dp(12)).coerceAtLeast(0))
-        val menuHeight = min(dp(48) * 2, controlsH)
-        val menuTop = min(headerTop + headerHeight, controlsH - menuHeight)
+        val menuHeight = min(dp(53) * 2, controlsH)
+        val menuTop = min(centerY + dp(26), controlsH - menuHeight)
         qualityMenu.place((controlsW - dp(12) - menuWidth).coerceAtLeast(0), menuTop, menuWidth, menuHeight)
         diagnostic.show(!mini && issue != null)
         diagnostic.text = issue
         val infoWidth = min(dp(220), controlsW)
-        diagnostic.place((controlsW - infoWidth) / 2, dp(58), infoWidth, dp(34))
+        val diagnosticTop = if (fullCall && timed) centerY + dp(42) else dp(58)
+        diagnostic.place((controlsW - infoWidth) / 2, diagnosticTop, infoWidth, dp(34))
         val retryToken = state["canRefreshToken"] == true
         recovery.show(!mini && !restart && !ending && (retryToken || (fullCall && state["bindingFailed"] == true)))
         recovery.text = if (retryToken) "重试" else "恢复画面"
         recovery.isEnabled = retryToken || controlsReady
         val recoveryWidth = min(dp(112), controlsW)
         val recoveryHeight = min(dp(44), controlsH)
-        recovery.place((controlsW - recoveryWidth) / 2, min(dp(96), controlsH - recoveryHeight),
+        recovery.place((controlsW - recoveryWidth) / 2, min(diagnosticTop + dp(38), controlsH - recoveryHeight),
             recoveryWidth, recoveryHeight)
         layoutButtons(controlsW, controlsH, safe.bottom, fullCall, probe, controlsReady, endLabel, canEnd)
     }
@@ -798,7 +910,7 @@ internal class NativeCallWindow(
 
     private fun layoutCardAvatar(view: View, w: Int, h: Int, primary: Boolean = false) {
         val side = min(dp(if (primary) 100 else 58), min((w * .7f).toInt(), h / 2))
-        view.translationY = (if (primary) 0f else -h * (11f / 150)) + side * (15f / 180)
+        view.translationY = (if (view === compactAvatar) -h * (11f / 150) else 0f) + side * (15f / 180)
         if (view.layoutParams.width != side) view.layoutParams = FrameLayout.LayoutParams(side, side, Gravity.CENTER)
     }
 
@@ -826,7 +938,8 @@ internal class NativeCallWindow(
         }
         speaker.bind(audioLabel, canControl, speakerActive)
         turn.bind(if (w > h) "切换竖屏" else "切换横屏", state["canToggleOrientation"] == true)
-        flip.bind("翻转摄像头", canControl && activeCam)
+        flip.bind("翻转摄像头", canControl)
+        if (!activeCam) flip.alpha = .48f
         end.bind(endLabel, canEnd, end = true)
         buttons.forEachIndexed { i, button ->
             button.show(!mini && (button === end || (fullCall && !probe) || (fullCall && button === turn)))
@@ -844,7 +957,9 @@ internal class NativeCallWindow(
     }
 
     private fun clear() {
+        observeGrip(false)
         sessionId = null
+        dismissCameraToast()
         dragTarget = null
         updateNetworkToast(0, false)
         updateLocalAvatar(null)

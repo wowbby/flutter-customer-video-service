@@ -70,6 +70,9 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   private var desiredSpeaker = true
   private var observers = [NSObjectProtocol]()
   private var overlay: HostCallOverlay?
+  private var videoGeometry = HostCallOverlay.VideoGeometry() {
+    didSet { overlay?.videoGeometry = videoGeometry }
+  }
   private var onAdmissionLoading: ((String?) -> Void)?
   private weak var boundLocal: UIView?
   private weak var boundRemote: UIView?
@@ -442,6 +445,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     }
     removeOverlay()
     let view = HostCallOverlay(frame: container.bounds)
+    view.videoGeometry = videoGeometry
     view.onAction = { [weak self] id, action in
       guard let self = self, self.presentation["sessionId"] as? String == id else { return }
       self.emit(["type": "presentationAction", "sessionId": id, "action": action])
@@ -1090,6 +1094,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       if let track = microphone?.track { policy.stop(engine.destroyCustomAudioTrack(track)) }
     }
     engine = nil; delegate = nil; remoteUid = nil; hasRemoteFrame = false
+    videoGeometry = HostCallOverlay.VideoGeometry()
     boundLocal = nil; boundRemote = nil; localBound = false; boundUid = nil; expectedPeer = nil
     let finish = { [self] () -> String in
       if microphone?.releaseSession() == false { policy.stop(-1) }
@@ -1199,8 +1204,20 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     _ = engine?.muteRemoteAudioStream(uid, mute: true)
     _ = engine?.muteRemoteVideoStream(uid, mute: true)
     boundUid = nil; boundRemote = nil; remoteUid = nil; hasRemoteFrame = false
+    videoGeometry.remote = nil
     callback(ticket, type: "remoteLeft", values: ["uid": uid])
   }
+  fileprivate func videoSize(_ ticket: SessionGate.Ticket, uid: UInt, size: CGSize, rotation: Int? = nil) {
+    guard gate.isCurrent(ticket), let displaySize = HostCallOverlay.VideoGeometry.displaySize(size, rotation: rotation ?? 0)
+      else { return }
+    // A first-frame callback can follow a more precise size/rotation callback.
+    if uid == 0 {
+      if videoGeometry.local == nil || rotation != nil { videoGeometry.local = displaySize }
+    } else if remoteUid == uid, videoGeometry.remote == nil || rotation != nil {
+      videoGeometry.remote = displaySize
+    }
+  }
+
   fileprivate func peerFrame(_ ticket: SessionGate.Ticket, uid: UInt) {
     guard gate.isCurrent(ticket), remoteUid == uid, !hasRemoteFrame else { return }
     hasRemoteFrame = true; callback(ticket, type: "remoteVideo", values: ["uid": uid])
@@ -1292,7 +1309,18 @@ private final class CallDelegate: NSObject, AgoraRtcEngineDelegate {
   func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinChannel channel: String, withUid uid: UInt, elapsed: Int) { deliver { $0.admitted($1, uid: uid) } }
   func rtcEngine(_ engine: AgoraRtcEngineKit, didJoinedOfUid uid: UInt, elapsed: Int) { deliver { $0.peerJoined($1, uid: uid) } }
   func rtcEngine(_ engine: AgoraRtcEngineKit, didOfflineOfUid uid: UInt, reason: AgoraUserOfflineReason) { deliver { $0.peerLeft($1, uid: uid) } }
-  func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoFrameOfUid uid: UInt, size: CGSize, elapsed: Int) { deliver { $0.peerFrame($1, uid: uid) } }
+  func rtcEngine(_ engine: AgoraRtcEngineKit, firstLocalVideoFrameWith size: CGSize, elapsed: Int, sourceType: AgoraVideoSourceType) {
+    guard sourceType == .camera else { return }
+    deliver { $0.videoSize($1, uid: 0, size: size) }
+  }
+  func rtcEngine(_ engine: AgoraRtcEngineKit, videoSizeChangedOf source: AgoraVideoSourceType,
+                 uid: UInt, size: CGSize, rotation: Int) {
+    guard uid != 0 || source == .camera else { return }
+    deliver { $0.videoSize($1, uid: uid, size: size, rotation: rotation) }
+  }
+  func rtcEngine(_ engine: AgoraRtcEngineKit, firstRemoteVideoFrameOfUid uid: UInt, size: CGSize, elapsed: Int) {
+    deliver { $0.videoSize($1, uid: uid, size: size); $0.peerFrame($1, uid: uid) }
+  }
   func rtcEngine(_ engine: AgoraRtcEngineKit, remoteVideoStats stats: AgoraRtcRemoteVideoStats) {
     let uid = stats.uid; let frames = stats.rendererOutputFrameRate
     deliver { $0.peerRenderStats($1, uid: uid, frames: frames) }

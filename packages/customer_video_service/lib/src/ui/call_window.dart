@@ -96,7 +96,7 @@ class _VideoServiceHostState extends State<VideoServiceHost> {
                       rect: rect,
                       child: Material(
                         key: ValueKey(m.state.sessionId),
-                        elevation: compactCard ? 7.5 : 12,
+                        elevation: compactCard ? 0 : 12,
                         animationDuration:
                             compactCard ? Duration.zero : kThemeChangeDuration,
                         color: widget.options.backgroundColor,
@@ -234,21 +234,28 @@ class _CallToastState extends State<_CallToast> {
   }
 
   @override
-  Widget build(BuildContext context) => !_visible
-      ? const SizedBox.shrink()
-      : IgnorePointer(
-          child: Center(
-              child: Semantics(
-                  liveRegion: true,
-                  child: Material(
-                      color: const Color(0xEB252525),
-                      borderRadius: BorderRadius.circular(12),
-                      child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 18, vertical: 12),
-                          child: Text(widget.message,
-                              style: const TextStyle(
-                                  color: Colors.white, fontSize: 15)))))));
+  Widget build(BuildContext context) =>
+      _visible ? _CallToastBody(widget.message) : const SizedBox.shrink();
+}
+
+class _CallToastBody extends StatelessWidget {
+  const _CallToastBody(this.message);
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+      child: Center(
+          child: Semantics(
+              liveRegion: true,
+              child: Material(
+                  color: const Color(0xEB252525),
+                  borderRadius: BorderRadius.circular(12),
+                  child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 18, vertical: 12),
+                      child: Text(message,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 15)))))));
 }
 
 // A sibling above the call sets both system-bar styles without replacing the
@@ -375,6 +382,22 @@ class _CallPanel extends StatefulWidget {
 
 class _CallPanelState extends State<_CallPanel> {
   bool qualityMenu = false;
+  Timer? _flipHint;
+
+  void _showFlipHint() {
+    if (_flipHint != null) return;
+    setState(() {
+      _flipHint = Timer(const Duration(seconds: 2), () {
+        setState(() => _flipHint = null);
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _flipHint?.cancel();
+    super.dispose();
+  }
 
   // The controller exposes failures through its state and the recovery notice.
   Future<void> _run(Future<void> Function() action) async {
@@ -389,6 +412,12 @@ class _CallPanelState extends State<_CallPanel> {
   void didUpdateWidget(_CallPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
     final state = widget.controller.state;
+    if (state.windowMode == CallWindowMode.mini ||
+        state.media.cameraEnabled ||
+        !state.media.controlsReady) {
+      _flipHint?.cancel();
+      _flipHint = null;
+    }
     if (state.windowMode == CallWindowMode.mini ||
         !widget.controller.showsCallSurface ||
         !state.media.controlsReady ||
@@ -554,9 +583,14 @@ class _CallPanelState extends State<_CallPanel> {
                 Opacity(
                     opacity:
                         widget.compactCard && role == VideoRole.local ? 0 : 1,
-                    child: video(role)),
+                    // The standalone window relies on system rotation. Keep the
+                    // video surfaces aligned with the host when controls turn.
+                    child: RotatedBox(
+                        quarterTurns: controller.callViewRotated ? -1 : 0,
+                        child: video(role))),
                 if (timedInset)
-                  _PeerVideoCard(controller: controller, role: role)
+                  _PeerVideoCard(
+                      controller: controller, role: role, showFooter: false)
                 else if (showPlaceholder)
                   if (inset && !local)
                     const _AvatarPreview()
@@ -654,14 +688,14 @@ class _CallPanelState extends State<_CallPanel> {
                 _ServiceAvatar(size: avatarSize),
                 SizedBox(height: small ? 10 : 20),
                 ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 187.5),
+                    constraints: const BoxConstraints(maxWidth: 216),
                     child: Text(waitLabel,
                         textAlign: TextAlign.center,
                         style: TextStyle(
                             color: options.foregroundColor,
-                            fontSize: 13,
+                            fontSize: 15,
                             fontWeight: FontWeight.w400,
-                            height: 18 / 13))),
+                            height: 21 / 15))),
               ]))),
         if (!widget.compactCard)
           Positioned(
@@ -701,16 +735,18 @@ class _CallPanelState extends State<_CallPanel> {
                       if (!waiting)
                         Align(
                             alignment: Alignment.topCenter,
-                            child: Padding(
-                                padding: const EdgeInsets.only(top: 10),
-                                child: subtitle != null
-                                    ? Text(subtitle,
-                                        style: TextStyle(
-                                            color: options.foregroundColor,
-                                            fontSize: 13))
-                                    : _CallClock(
-                                        controller: controller,
-                                        color: options.foregroundColor))),
+                            child: Transform.translate(
+                                offset: Offset((safe.right - safe.left) / 2, 0),
+                                child: Padding(
+                                    padding: const EdgeInsets.only(top: 10),
+                                    child: subtitle != null
+                                        ? Text(subtitle,
+                                            style: TextStyle(
+                                                color: options.foregroundColor,
+                                                fontSize: 13))
+                                        : _CallClock(
+                                            controller: controller,
+                                            color: options.foregroundColor)))),
                       Align(
                           alignment: Alignment.topLeft,
                           child: SizedBox(
@@ -782,6 +818,7 @@ class _CallPanelState extends State<_CallPanel> {
                           child: options.controlsBuilder
                                   ?.call(context, controller, footer) ??
                               footer)))),
+        if (_flipHint != null) const _CallToastBody('摄像头已关闭，无法翻转'),
         if (qualityMenu && !waiting && !mini && !state.probe) ...[
           Positioned.fill(
               child: GestureDetector(
@@ -792,7 +829,7 @@ class _CallPanelState extends State<_CallPanel> {
               top: math.max(
                   safe.top,
                   math.min(headerTop + headerHeight,
-                      bounds.maxHeight - safe.bottom - 96)),
+                      bounds.maxHeight - safe.bottom - _QualityMenu.height)),
               right: safe.right + 12,
               child: _QualityMenu(
                   selected: state.media.quality,
@@ -827,9 +864,12 @@ class _CallPanelState extends State<_CallPanel> {
           label: '翻转摄像头',
           icon: _CallGlyph.flip,
           small: small,
-          onTap: canControl && media.cameraEnabled
-              ? () => _run(controller.switchCamera)
-              : null),
+          dimmed: !media.cameraEnabled,
+          onTap: !canControl
+              ? null
+              : media.cameraEnabled
+                  ? () => _run(controller.switchCamera)
+                  : _showFlipHint),
     ];
     final firstRow = [
       _CallControl(
@@ -846,10 +886,10 @@ class _CallPanelState extends State<_CallPanel> {
           label: switch (media.audioRoute) {
             AudioRoute.wired => '有线耳机',
             AudioRoute.bluetooth => '蓝牙设备',
-            _ => controller.speakerActive ? '扬声器已开' : '扬声器已关',
+            _ => controller.speakerDisplayActive ? '扬声器已开' : '扬声器已关',
           },
           icon: _CallGlyph.speaker,
-          active: controller.speakerActive,
+          active: controller.speakerDisplayActive,
           small: small,
           onTap: canControl ? () => _run(controller.toggleSpeaker) : null),
       _CallControl(

@@ -299,6 +299,10 @@ class VideoServiceController extends SessionNotifier
 
   /// Uses the observed audio route when the OS changes the output device.
   bool get speakerActive => _manager.speakerActive;
+
+  /// Button label and icon follow the latest tap until the route is confirmed.
+  /// Use [speakerActive] for the observed output.
+  bool get speakerDisplayActive => _manager.speakerDisplayActive;
   Future<void> toggleSpeaker() => _control(_manager.toggleSpeaker);
   bool get canRefreshToken => _manager.canRefreshToken;
   Future<void> switchCamera() => _control(_manager.switchCamera);

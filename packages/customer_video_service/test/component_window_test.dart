@@ -410,7 +410,17 @@ void main() {
       final originalInset = tester.element(secondary);
       final waitLabel = find.text('等待坐席接听，请稍等…');
       expect(waitLabel, findsOneWidget);
-      expect(tester.getTopLeft(waitLabel).dy, closeTo(370, .01));
+      void checkWaitingText(Finder label) {
+        final text = tester.widget<Text>(label);
+        expect(text.style!.fontSize, 15);
+        expect(text.style!.height, 21 / 15);
+        expect(tester.renderObject<RenderBox>(label).constraints.maxWidth, 216);
+        expect(tester.getTopLeft(label).dy, closeTo(370, .01));
+        expect(tester.getBottomLeft(label).dy,
+            lessThan(tester.getTopLeft(find.text('取消')).dy));
+      }
+
+      checkWaitingText(waitLabel);
       expect(tester.getTopLeft(find.text('取消')).dy, closeTo(744, .01));
       final avatar = tester.getRect(find.image(const AssetImage(
           'assets/service_avatar.png',
@@ -440,7 +450,7 @@ void main() {
       transport.emit('remoteJoined', session, {'uid': 23});
       transport.emit('remoteVideo', session, {'uid': 23});
       await tester.pump();
-      expect(find.textContaining('前面还有1人'), findsOneWidget);
+      checkWaitingText(find.textContaining('前面还有1人'));
       expect(find.text('麦克风已开'), findsNothing);
       await tester.tap(find.byTooltip('缩小窗口'));
       await tester.pump();
@@ -470,7 +480,7 @@ void main() {
       await tester.tap(find.text('等待接听'));
       await tester.pump();
       expect(manager.state.windowMode, CallWindowMode.full);
-      expect(find.textContaining('前面还有1人'), findsOneWidget);
+      checkWaitingText(find.textContaining('前面还有1人'));
       manager.minimize();
       await tester.pump();
       final draggedRect = tester.getRect(card);
@@ -537,7 +547,15 @@ void main() {
       InkWell flipControl() => tester.widget<InkWell>(find
           .ancestor(of: find.text('翻转摄像头'), matching: find.byType(InkWell))
           .first);
-      expect(flipControl().onTap, isNull);
+      expect(flipControl().onTap, isNotNull);
+      await tester.tap(find.text('翻转摄像头'));
+      await tester.pump();
+      await tester.tap(find.text('翻转摄像头'));
+      await tester.pump();
+      expect(find.text('摄像头已关闭，无法翻转'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('摄像头已关闭，无法翻转'), findsNothing);
+      expect(transport.calls.where((c) => c.$1 == 'switchCamera'), isEmpty);
       expect(find.text('摄像头已关'), findsOneWidget);
       final userAvatar = find.bySemanticsLabel('用户头像');
       final cameraBackdrop = find.byWidgetPredicate((widget) =>
@@ -557,7 +575,9 @@ void main() {
       expect(agentAvatar, findsNothing);
       expect(cameraBackdrop, findsNothing);
       expect(tester.getRect(avatarCard), tester.getRect(primary));
-      expect(find.descendant(of: avatarCard, matching: clock), findsOneWidget);
+      expect(find.descendant(of: avatarCard, matching: clock), findsNothing);
+      expect(clock, findsOneWidget);
+      expect(tester.getCenter(userAvatar).dy, tester.getCenter(primary).dy);
       expect(tester.getCenter(userAvatar).dx, tester.getCenter(primary).dx);
       transport.emit('mediaTrackState', session,
           {'track': 'remoteVideo', 'uid': 23, 'state': 0, 'reason': 5});
@@ -640,12 +660,34 @@ void main() {
         await tester.pump();
         expect(find.text(route.value), findsOneWidget);
       }
+      await tester.tap(find.text('扬声器已开'));
+      await tester.pump();
+      expect(find.text('扬声器已关'), findsOneWidget);
+      expect(manager.speakerDisplayActive, isFalse);
+      expect(manager.speakerActive, isTrue);
+      await tester.tap(find.text('扬声器已关'));
+      await tester.pump();
+      expect(find.text('扬声器已开'), findsOneWidget);
+      expect(
+          transport.calls
+              .where((c) => c.$1 == 'setSpeaker')
+              .map((c) => c.$2['enabled']),
+          [false, true]);
+      // An older route change may arrive after the second tap.
+      transport.emit('audioRoute', session, {'route': 'earpiece'});
+      await tester.pump();
+      expect(find.text('扬声器已开'), findsOneWidget);
+      transport.emit('audioRoute', session, {'route': 'speaker'});
+      await tester.pump();
+      expect(find.text('扬声器已开'), findsOneWidget);
       await tester.tap(find.text('标清'));
       await tester.pump();
       final menuRow = find
           .ancestor(of: find.text('高清'), matching: find.byType(InkWell))
           .first;
-      expect(tester.getRect(menuRow), const Rect.fromLTWH(243, 152, 120, 48));
+      expect(tester.getRect(menuRow), const Rect.fromLTWH(243, 157, 120, 53));
+      expect(tester.getSize(find.byKey(const ValueKey('quality-divider'))),
+          const Size(80, 0.5));
       await tester.tapAt(const Offset(20, 300));
       await tester.pump();
       expect(find.text('高清'), findsNothing);
@@ -669,20 +711,34 @@ void main() {
       manager.restore();
       await tester.pump();
       expect(find.text('标清'), findsNothing);
+      int displayTurns(Finder video) =>
+          tester
+              .widgetList<RotatedBox>(
+                  find.ancestor(of: video, matching: find.byType(RotatedBox)))
+              .fold<int>(0, (turns, box) => turns + box.quarterTurns) %
+          4;
+      expect(displayTurns(primary), 0);
+      expect(displayTurns(secondary), 0);
       await tester.tap(find.text('切换横屏'));
       await tester.pump();
       expect(manager.callViewRotated, isTrue);
       expect(find.text('切换竖屏'), findsOneWidget);
+      expect(displayTurns(primary), 0);
+      expect(displayTurns(secondary), 0);
       expect(tester.element(secondary), same(originalInset));
       await tester.tap(find.byTooltip('缩小窗口'));
       await tester.pump();
       expect(manager.callViewRotated, isFalse);
+      expect(displayTurns(primary), 0);
+      expect(displayTurns(secondary), 0);
       expect(manager.state.windowMode, CallWindowMode.mini);
       expect(tester.element(primary), same(originallyMounted));
       await tester.tap(activeCard);
       await tester.pump();
       expect(manager.callViewRotated, isTrue);
       expect(find.text('切换竖屏'), findsOneWidget);
+      expect(displayTurns(primary), 0);
+      expect(displayTurns(secondary), 0);
       expect(tester.element(primary), same(originallyMounted));
       expect(tester.element(secondary), same(originalInset));
       expect(tester.takeException(), isNull);

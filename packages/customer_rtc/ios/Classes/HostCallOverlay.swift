@@ -1,3 +1,4 @@
+import CoreMotion
 import Flutter
 import ImageIO
 import UIKit
@@ -44,13 +45,22 @@ private func callCardSize(width: CGFloat, height: CGFloat) -> CGSize {
   return CGSize(width: 84 * scale, height: 150 * scale)
 }
 
-private func layoutCard(in bounds: CGRect, avatar: UIImageView, caption: UILabel, border: CAGradientLayer) {
+// The 259px export's visible portrait is 180px wide and centered 15.5px
+// above the bitmap center. Rotate the optical offset with the portrait.
+private func placeServicePortrait(_ avatar: UIImageView, center: CGPoint, scale: CGFloat, quarterTurns: Int) {
+  let rotation = CGAffineTransform(rotationAngle: CGFloat(quarterTurns) * .pi / 2)
+  let offset = CGPoint(x: 0, y: 15.5 * scale).applying(rotation)
+  avatar.bounds.size = CGSize(width: 259 * scale, height: 259 * scale)
+  avatar.transform = rotation
+  avatar.center = CGPoint(x: center.x + offset.x, y: center.y + offset.y)
+}
+
+private func layoutCard(in bounds: CGRect, avatar: UIImageView, caption: UILabel? = nil,
+                        border: CAGradientLayer, quarterTurns: Int = 0) {
   let scale = bounds.width / 84
-  // The 259px export's visible portrait is 180px wide and centered 15.5px above the bitmap center.
-  let portraitScale = 58 * scale / 180
-  avatar.bounds.size = CGSize(width: 259 * portraitScale, height: 259 * portraitScale)
-  avatar.center = CGPoint(x: bounds.midX, y: 64 * scale + 15.5 * portraitScale)
-  caption.frame = CGRect(x: 1.5 * scale, y: 120.5 * scale, width: 81 * scale, height: 28 * scale)
+  let center = CGPoint(x: bounds.midX, y: caption == nil ? bounds.midY : 64 * scale)
+  placeServicePortrait(avatar, center: center, scale: 58 * scale / 180, quarterTurns: quarterTurns)
+  caption?.frame = CGRect(x: 1.5 * scale, y: 120.5 * scale, width: 81 * scale, height: 28 * scale)
   CATransaction.begin()
   CATransaction.setDisableActions(true)
   border.frame = bounds
@@ -63,9 +73,120 @@ private func layoutCard(in bounds: CGRect, avatar: UIImageView, caption: UILabel
   CATransaction.commit()
 }
 
+/// Keep Agora's bound surface at the stream aspect across primary/inset changes.
+/// Only its clipping viewport changes shape, so even the last rendered frame
+/// keeps its proportions while waiting for the next frame.
+private final class VideoViewport: UIView {
+  let canvas = UIView()
+  private let content = UIView()
+  var streamSize: CGSize?
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    clipsToBounds = true
+    backgroundColor = UIColor(white: 0.07, alpha: 1)
+    isUserInteractionEnabled = false
+    addSubview(content)
+    content.addSubview(canvas)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func place(in rect: CGRect, panelSize: CGSize, quarterTurns: Int = 0) {
+    frame = rect
+    guard rect.width > 0, rect.height > 0 else { return }
+    // Keep the provisional canvas in pre-rotation coordinates as well. Using
+    // a landscape panel as a portrait source would crop twice before frame one.
+    let swapAxes = !quarterTurns.isMultiple(of: 2)
+    let source = streamSize ?? (swapAxes ? CGSize(width: panelSize.height, height: panelSize.width) : panelSize)
+    let sizeFactor = min(1, max(panelSize.width, panelSize.height) / max(source.width, source.height))
+    let size = CGSize(width: source.width * sizeFactor, height: source.height * sizeFactor)
+    let visibleSize = swapAxes ? CGSize(width: size.height, height: size.width) : size
+    let scale = max(rect.width / visibleSize.width, rect.height / visibleSize.height)
+    // Never transform the SDK view itself. Its frame and bounds must agree
+    // if the renderer inspects them while allocating a new backing surface.
+    if canvas.bounds.size != size {
+      content.bounds = CGRect(origin: .zero, size: size)
+      canvas.frame = content.bounds
+    }
+    content.center = CGPoint(x: bounds.midX, y: bounds.midY)
+    content.transform = CGAffineTransform(rotationAngle: CGFloat(quarterTurns) * .pi / 2)
+      .scaledBy(x: scale, y: scale)
+  }
+}
+
+// Raw accelerometer axes stay fixed to the handset even when interface
+// rotation is locked. Ignore motion, near-flat positions and diagonal turns.
+struct CallDisplayOrientation {
+  private(set) var turns = 0
+  private(set) var panelTurns = 0
+  private var candidate: Int?
+
+  mutating func selectLandscape(_ enabled: Bool) {
+    // Only a fresh landscape selection defaults to the left. Once selected,
+    // keep the chosen side through portrait, diagonal and flat positions.
+    if !enabled {
+      panelTurns = 0
+    } else if panelTurns == 0 {
+      panelTurns = turns == -1 ? -1 : 1
+    }
+  }
+
+  mutating func sample(x: Double, y: Double, z: Double) -> Bool {
+    guard (0.64...1.44).contains(x*x + y*y + z*z), max(abs(x), abs(y)) >= 0.60,
+          abs(abs(x) - abs(y)) >= 0.18 else {
+      candidate = nil
+      return false
+    }
+    let next = abs(x) > abs(y) ? (x < 0 ? 1 : -1) : (y < 0 ? 0 : 2)
+    guard next != turns, candidate == next else {
+      candidate = next
+      return false
+    }
+    turns = next
+    if panelTurns != 0, abs(next) == 1 { panelTurns = next }
+    candidate = nil
+    return true
+  }
+
+  func relativeTurns(interface: UIInterfaceOrientation, panelTurns: Int) -> Int {
+    let host: Int
+    switch interface {
+    case .landscapeRight: host = 1
+    case .landscapeLeft: host = -1
+    case .portraitUpsideDown: host = 2
+    default: host = 0
+    }
+    return (turns - host - panelTurns) % 4
+  }
+}
+
 /// Drawn inside a host-owned top-level view. Uncovered pixels pass touches to the page.
 final class HostCallOverlay: UIView {
-  let localVideo = UIView(), remoteVideo = UIView()
+  private let localViewport = VideoViewport(), remoteViewport = VideoViewport()
+  var localVideo: UIView { localViewport.canvas }
+  var remoteVideo: UIView { remoteViewport.canvas }
+
+  struct VideoGeometry: Equatable {
+    var local: CGSize?
+    var remote: CGSize?
+
+    static func displaySize(_ size: CGSize, rotation: Int) -> CGSize? {
+      guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+            rotation.isMultiple(of: 90) else { return nil }
+      return rotation.isMultiple(of: 180) ? size : CGSize(width: size.height, height: size.width)
+    }
+  }
+
+  var videoGeometry = VideoGeometry() {
+    didSet {
+      guard videoGeometry != oldValue else { return }
+      localViewport.streamSize = videoGeometry.local
+      remoteViewport.streamSize = videoGeometry.remote
+      setNeedsLayout()
+    }
+  }
+
   private let panel = UIView(), shade = UIView(), insetPlaceholder = UIView()
   private let gradient = CAGradientLayer(), avatar = UIImageView()
   private let localAvatar = UIImageView()
@@ -74,12 +195,13 @@ final class HostCallOverlay: UIView {
   private var weakMask = 0
   private var dismissToast: DispatchWorkItem?
   private let statusBarShade = CAGradientLayer(), homeIndicatorShade = CAGradientLayer()
-  private let insetChrome = UIButton(type: .custom), insetGradient = CAGradientLayer(), insetTime = UILabel()
+  private let insetChrome = UIButton(type: .custom), insetGradient = CAGradientLayer()
   private let primaryPlaceholder = UIView(), primaryBackground = UIImageView(), primaryAvatar = UIImageView()
   private let insetAvatar = UIImageView(), waitingBackground = UIImageView(), waitingLabel = UILabel(), status = UILabel()
   private let miniCard = UIButton(type: .custom), cardGradient = CAGradientLayer()
   private let cardBorder = callCardBorder(), insetBorder = callCardBorder()
   private let cardAvatar = UIImageView(), cardCaption = UILabel()
+  private let waitingLineHeight: CGFloat = 21
   private let waitingColors = [
     UIColor(red: 34/255, green: 45/255, blue: 45/255, alpha: 1).cgColor,
     UIColor(red: 39/255, green: 52/255, blue: 52/255, alpha: 1).cgColor
@@ -87,7 +209,10 @@ final class HostCallOverlay: UIView {
   private let waitingCaptionColor = UIColor(red: 69/255, green: 83/255, blue: 83/255, alpha: 0.4)
   private let timeLabel = UILabel(), timeCaption = UILabel()
   private let modeButton = UIButton(type: .system), qualityButton = UIButton(type: .system)
-  private let qualityBackdrop = UIControl(), qualityMenu = UIView()
+  private let qualityBackdrop = UIControl(), qualityMenu = UIView(), qualityDivider = UIView()
+  private let cameraToast = UILabel()
+  private var dismissCameraToast: DispatchWorkItem?
+  private var cameraOff = false
   private let sd = UIButton(type: .custom), hd = UIButton(type: .custom)
   private let recoveryButton = UIButton(type: .system)
   private let mic = CallActionButton(icon: "mic"), speaker = CallActionButton(icon: "speaker")
@@ -96,6 +221,9 @@ final class HostCallOverlay: UIView {
   private let minimizeIcon = callIcon("minimize", size: 24)
   private let waitingMinimizeIcon = callIcon("minimize_wait", size: 24)
   private var mini = true, localPrimary = false, waiting = true, rotated = false
+  private var motion: CMMotionManager?
+  private var displayOrientation = CallDisplayOrientation()
+  private var tracksOrientation = false
   private var dragPosition: CGPoint?
   private weak var activePan: UIPanGestureRecognizer?
   private var callStartUptime: TimeInterval?, frozenDuration: TimeInterval?
@@ -135,18 +263,16 @@ final class HostCallOverlay: UIView {
     homeIndicatorShade.startPoint = CGPoint(x: 0.5, y: 1)
     homeIndicatorShade.endPoint = CGPoint(x: 0.5, y: 0)
     panel.clipsToBounds = true
-    for video in [localVideo, remoteVideo] {
-      video.clipsToBounds = true
-      video.backgroundColor = UIColor(white: 0.07, alpha: 1)
-      video.isUserInteractionEnabled = false
-      panel.addSubview(video)
-    }
+    panel.addSubview(localViewport)
+    panel.addSubview(remoteViewport)
 
     waitingBackground.image = imageAsset("call_wait_background.jpg")
     waitingBackground.contentMode = .scaleAspectFill
     waitingBackground.clipsToBounds = true
     panel.addSubview(waitingBackground)
     let brandImage = imageAsset("service_avatar.png")
+    primaryAvatar.accessibilityIdentifier = "customer_rtc.primaryAvatar"
+    insetAvatar.accessibilityIdentifier = "customer_rtc.insetAvatar"
     for image in [avatar, insetAvatar, cardAvatar, primaryAvatar] {
       image.image = brandImage
       image.tintColor = .systemTeal
@@ -175,13 +301,6 @@ final class HostCallOverlay: UIView {
       self.send("swapVideo")
     }, for: .touchUpInside)
     insetChrome.clipsToBounds = true
-    insetTime.accessibilityIdentifier = "customer_rtc.insetTime"
-    insetTime.textAlignment = .center
-    insetTime.textColor = .white
-    insetTime.font = .monospacedDigitSystemFont(ofSize: 14, weight: .medium)
-    insetTime.adjustsFontSizeToFitWidth = true
-    insetTime.backgroundColor = UIColor(red: 9.0/255, green: 64.0/255, blue: 61.0/255, alpha: 0.4)
-    insetChrome.addSubview(insetTime)
     insetChrome.layer.addSublayer(insetBorder)
     panel.addSubview(insetChrome)
     shade.isUserInteractionEnabled = false
@@ -198,13 +317,15 @@ final class HostCallOverlay: UIView {
       panel.addSubview(label)
     }
     waitingLabel.numberOfLines = 3
-    waitingLabel.font = .systemFont(ofSize: 13)
+    waitingLabel.font = .systemFont(ofSize: 15)
     status.backgroundColor = UIColor.black.withAlphaComponent(0.67)
     status.font = .systemFont(ofSize: 12)
     status.adjustsFontSizeToFitWidth = true
     status.layer.cornerRadius = 8
     status.clipsToBounds = true
     timeLabel.font = .monospacedDigitSystemFont(ofSize: 17, weight: .medium)
+    timeLabel.accessibilityIdentifier = "customer_rtc.time"
+    timeLabel.adjustsFontSizeToFitWidth = true
     timeCaption.font = .systemFont(ofSize: 13)
     timeCaption.text = "通话时长"
     for button in [modeButton, qualityButton, recoveryButton] {
@@ -247,7 +368,11 @@ final class HostCallOverlay: UIView {
       button.accessibilityIdentifier = "customer_rtc." + action
       button.addAction(UIAction { [weak self, weak button] _ in
         guard let button = button, button.isEnabled, !button.isHidden else { return }
-        self?.send(action)
+        if action == "switchCamera", self?.cameraOff == true {
+          self?.showCameraToast()
+        } else {
+          self?.send(action)
+        }
       }, for: .touchUpInside)
     }
     qualityBackdrop.isHidden = true
@@ -257,7 +382,7 @@ final class HostCallOverlay: UIView {
     panel.addSubview(qualityBackdrop)
     qualityMenu.accessibilityIdentifier = "customer_rtc.qualityMenu"
     qualityMenu.backgroundColor = .white
-    qualityMenu.layer.cornerRadius = 16
+    qualityMenu.layer.cornerRadius = 20
     qualityMenu.layer.shadowColor = UIColor.black.cgColor
     qualityMenu.layer.shadowOpacity = 0.24
     qualityMenu.layer.shadowRadius = 4
@@ -275,6 +400,21 @@ final class HostCallOverlay: UIView {
       }, for: .touchUpInside)
       qualityMenu.addSubview(button)
     }
+    qualityDivider.accessibilityIdentifier = "customer_rtc.qualityDivider"
+    qualityDivider.backgroundColor = UIColor.black.withAlphaComponent(0.072)
+    qualityDivider.isUserInteractionEnabled = false
+    qualityMenu.addSubview(qualityDivider)
+    cameraToast.accessibilityIdentifier = "customer_rtc.cameraToast"
+    cameraToast.text = "摄像头已关闭，无法翻转"
+    cameraToast.font = networkToast.font
+    cameraToast.backgroundColor = networkToast.backgroundColor
+    cameraToast.textColor = .white
+    cameraToast.textAlignment = .center
+    cameraToast.adjustsFontSizeToFitWidth = true
+    cameraToast.layer.cornerRadius = 10
+    cameraToast.clipsToBounds = true
+    cameraToast.isHidden = true
+    panel.addSubview(cameraToast)
     let drag = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
     status.addGestureRecognizer(drag)
     status.isUserInteractionEnabled = true
@@ -301,9 +441,21 @@ final class HostCallOverlay: UIView {
   }
 
   required init?(coder: NSCoder) { nil }
-  deinit { timer?.invalidate() }
+  deinit {
+    timer?.invalidate()
+    motion?.stopAccelerometerUpdates()
+  }
 
   private var recoveryAction = "rebindVideo"
+
+  private func showCameraToast() {
+    guard cameraToast.isHidden, isFullScreenCall else { return }
+    cameraToast.isHidden = false
+    UIAccessibility.post(notification: .announcement, argument: cameraToast.text)
+    let dismiss = DispatchWorkItem { [weak self] in self?.cameraToast.isHidden = true }
+    dismissCameraToast = dismiss
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: dismiss)
+  }
 
   private func updateLocalAvatar(path: String?) {
     guard path != localAvatarPath else { return }
@@ -343,9 +495,12 @@ final class HostCallOverlay: UIView {
                announceWeak: Bool = true) {
     let wasFullScreen = isFullScreenCall
     let id = snapshot["sessionId"] as? String
-    if sessionId != id {
+    let changedSession = sessionId != id
+    if changedSession {
       updateNetworkToast(mask: 0, announce: false)
       updateLocalAvatar(path: nil)
+      stopMotion()
+      displayOrientation = CallDisplayOrientation()
       dragPosition = nil
       activePan = nil
       qualityBackdrop.isHidden = true
@@ -357,6 +512,7 @@ final class HostCallOverlay: UIView {
     accessibilityViewIsModal = isFullScreenCall
     if wasFullScreen != isFullScreenCall { onFullScreenChanged?(isFullScreenCall) }
     rotated = !mini && snapshot["rotated"] as? Bool == true
+    displayOrientation.selectLandscape(rotated)
     localPrimary = snapshot["primaryVideo"] as? String == "local"
     let phase = snapshot["phase"] as? String ?? ""
     let probe = snapshot["probe"] as? Bool == true
@@ -372,9 +528,15 @@ final class HostCallOverlay: UIView {
     let quality = snapshot["quality"] as? String
     let qualityLabel = ["sd": "标清", "hd": "高清"][quality ?? ""] ?? "清晰度"
     let regularControls = !mini && surface
-    panel.backgroundColor = waiting ? UIColor(red: 29.0 / 255, green: 38.0 / 255, blue: 38.0 / 255, alpha: 1) : .black
+    cameraOff = !cameraEnabled
+    if changedSession || !regularControls || !cameraOff || phase == "ending" {
+      dismissCameraToast?.cancel()
+      cameraToast.isHidden = true
+    }
     let mediaCard = mini && (snapshot["answeredMiniCard"] as? Bool == true || snapshot["previewMiniCard"] as? Bool == true)
     let compactCard = mediaCard || (mini && snapshot["awaitingAnswer"] as? Bool == true)
+    panel.backgroundColor = waiting ? UIColor(red: 29.0 / 255, green: 38.0 / 255, blue: 38.0 / 255, alpha: 1) :
+      (compactCard ? .clear : .black)
     let businessDuration = snapshot["connectedDurationMs"] as? NSNumber
     // A preview can predate seat acceptance. Only the business sample is used after acceptance.
     let sample = (businessDuration ?? snapshot["miniElapsedMs"] as? NSNumber).map { max(0, $0.doubleValue) / 1000 }
@@ -385,12 +547,12 @@ final class HostCallOverlay: UIView {
     updateNetworkToast(mask: mask, announce: announceWeak)
     updateLocalAvatar(path: id == nil ? nil : snapshot["localAvatarPath"] as? String)
     miniCard.isHidden = !compactCard
-    localVideo.isHidden = waiting || compactCard || !cameraEnabled
+    localViewport.isHidden = waiting || compactCard || !cameraEnabled
     let cardReceivesVideo = !probe && mediaCard
     let remoteCardHasVideo = snapshot["miniRemoteVideo"] as? Bool ?? hasRemoteVideo
     let cardShowsVideo = cardReceivesVideo && remoteCardHasVideo
     // Keep the remote renderer visible behind the opaque avatar until its first frame.
-    remoteVideo.isHidden = waiting || (compactCard && !cardReceivesVideo)
+    remoteViewport.isHidden = waiting || (compactCard && !cardReceivesVideo)
     cardAvatar.isHidden = cardShowsVideo
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -399,8 +561,10 @@ final class HostCallOverlay: UIView {
     CATransaction.commit()
     let label = mediaCard ? (probe ? "无媒体测试" : "通话中") : "等待接听"
     miniCard.accessibilityLabel = label + "，恢复全屏"
-    cardCaption.backgroundColor = mediaCard ? insetTime.backgroundColor : waitingCaptionColor
-    cardCaption.font = cardReceivesVideo ? insetTime.font : .systemFont(ofSize: 14, weight: .medium)
+    cardCaption.backgroundColor = mediaCard ?
+      UIColor(red: 9.0/255, green: 64.0/255, blue: 61.0/255, alpha: 0.4) : waitingCaptionColor
+    cardCaption.font = cardReceivesVideo ? .monospacedDigitSystemFont(ofSize: 14, weight: .medium) :
+      .systemFont(ofSize: 14, weight: .medium)
     cardCaption.text = cardReceivesVideo ? "00:00" : label
     miniCard.accessibilityValue = cardReceivesVideo ? cardCaption.text : nil
     waitingBackground.isHidden = !waiting
@@ -409,8 +573,8 @@ final class HostCallOverlay: UIView {
     let waitText = snapshot["queueLabel"] as? String ?? "等待坐席接听，请稍等…"
     let paragraph = NSMutableParagraphStyle()
     paragraph.alignment = .center
-    paragraph.minimumLineHeight = 18
-    paragraph.maximumLineHeight = 18
+    paragraph.minimumLineHeight = waitingLineHeight
+    paragraph.maximumLineHeight = waitingLineHeight
     waitingLabel.attributedText = NSAttributedString(string: waitText, attributes: [.paragraphStyle: paragraph])
     insetPlaceholder.isHidden = mini || waiting || probe || (localPrimary ? remoteCardHasVideo : cameraEnabled)
     primaryPlaceholder.isHidden = !regularControls || probe || (localPrimary ? cameraEnabled : remoteCardHasVideo)
@@ -436,7 +600,7 @@ final class HostCallOverlay: UIView {
     if !canControl || qualityButton.isHidden { qualityBackdrop.isHidden = true }
     for (button, value) in [(sd, "sd"), (hd, "hd")] {
       button.isSelected = quality == value
-      button.titleLabel?.font = .systemFont(ofSize: 14, weight: button.isSelected ? .semibold : .regular)
+      button.titleLabel?.font = .systemFont(ofSize: 15, weight: button.isSelected ? .semibold : .regular)
     }
 
     let route = snapshot["audioRoute"] as? String
@@ -452,8 +616,10 @@ final class HostCallOverlay: UIView {
     flip.configure("翻转摄像头", active: false)
     for button in [mic, speaker, camera, flip] {
       button.isHidden = !regularControls
-      button.isEnabled = canControl && (button !== flip || cameraEnabled)
+      button.isEnabled = canControl
     }
+    flip.alpha = canControl && cameraEnabled ? 1 : 0.55
+    flip.accessibilityHint = cameraOff ? cameraToast.text : nil
     orientation.isHidden = !regularControls
     orientation.isEnabled = snapshot["canToggleOrientation"] as? Bool == true
     let endLabel = retryEnd && !restart ? "再次挂断" : (probe ? "结束测试" : (surface ? "挂断" : "取消"))
@@ -482,21 +648,55 @@ final class HostCallOverlay: UIView {
     status.isHidden = compactCard || status.text == nil
     timeLabel.isHidden = !regularControls || businessDuration == nil || phase == "ending"
     timeCaption.isHidden = timeLabel.isHidden
-    insetTime.isHidden = insetChrome.isHidden || callStartUptime == nil || phase == "ending"
+    tracksOrientation = regularControls && !probe && phase != "ending"
+    updateMotion()
     updateTimer()
     setNeedsLayout()
   }
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    let center = NotificationCenter.default
+    center.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+    center.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
+    if window != nil {
+      center.addObserver(self, selector: #selector(updateMotion), name: UIApplication.didBecomeActiveNotification, object: nil)
+      center.addObserver(self, selector: #selector(stopMotion), name: UIApplication.willResignActiveNotification, object: nil)
+    }
+    updateMotion()
     updateTimer()
+  }
+
+  @objc private func stopMotion() {
+    motion?.stopAccelerometerUpdates()
+    motion = nil
+  }
+
+  @objc private func updateMotion() {
+    guard tracksOrientation, window != nil, isFullScreenCall, UIApplication.shared.applicationState == .active else {
+      stopMotion()
+      return
+    }
+    guard motion == nil else { return }
+    let source = CMMotionManager()
+    guard source.isAccelerometerAvailable else { return }
+    motion = source
+    source.accelerometerUpdateInterval = 0.1
+    source.startAccelerometerUpdates(to: .main) { [weak self, weak source] data, _ in
+      guard let self, let source, self.motion === source, let a = data?.acceleration else { return }
+      self.updateAcceleration(x: a.x, y: a.y, z: a.z)
+    }
+  }
+
+  func updateAcceleration(x: Double, y: Double, z: Double) {
+    if displayOrientation.sample(x: x, y: y, z: z) { setNeedsLayout() }
   }
 
   private func updateTimer() {
     timer?.invalidate()
     timer = nil
     guard window != nil, !isHidden, let start = callStartUptime,
-          !timeLabel.isHidden || !insetTime.isHidden || !miniCard.isHidden else { return }
+          !timeLabel.isHidden || !miniCard.isHidden else { return }
     let elapsed = frozenDuration ?? max(0, ProcessInfo.processInfo.systemUptime - start)
     let seconds = Int(elapsed)
     let duration = seconds < 3600 ? String(format: "%02d:%02d", seconds / 60, seconds % 60) :
@@ -505,8 +705,6 @@ final class HostCallOverlay: UIView {
     if mini {
       cardCaption.text = duration
       miniCard.accessibilityValue = duration
-    } else {
-      insetTime.text = duration
     }
     guard frozenDuration == nil else { return }
     // Return to the actual next second boundary after UI stalls or a host handoff.
@@ -541,9 +739,15 @@ final class HostCallOverlay: UIView {
     let keyboardTop = keyboardLayoutGuide.layoutFrame.minY
     if keyboardTop > area.minY { area.size.height = min(area.height, keyboardTop - area.minY) }
     guard area.width > 0, area.height > 0 else { return }
+    let panelTurns = displayOrientation.panelTurns
+    let panelRotation = CGAffineTransform(rotationAngle: CGFloat(panelTurns) * .pi / 2)
+    networkToast.transform = panelRotation
     let toastSize = networkToast.sizeThatFits(area.size)
     networkToast.bounds.size = CGSize(width: min(area.width, toastSize.width + 28), height: min(area.height, toastSize.height + 16))
     networkToast.center = CGPoint(x: area.midX, y: area.midY)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
     panel.transform = .identity
     let compactCard = !miniCard.isHidden
     if mini {
@@ -559,40 +763,42 @@ final class HostCallOverlay: UIView {
     } else {
       panel.bounds = CGRect(origin: .zero, size: rotated ? CGSize(width: bounds.height, height: bounds.width) : bounds.size)
       panel.center = CGPoint(x: bounds.midX, y: bounds.midY)
-      if rotated { panel.transform = CGAffineTransform(rotationAngle: .pi / 2) }
+      panel.transform = panelRotation
     }
     let b = panel.bounds
     panel.layer.cornerRadius = compactCard ? 20 * b.width / 84 : (mini ? 12 : 0)
     if compactCard {
       // A host can first attach while minimized. Keep both SDK canvases sized for binding.
-      localVideo.frame = b
-      remoteVideo.frame = b
-      remoteVideo.layer.cornerRadius = 0
+      localViewport.place(in: b, panelSize: bounds.size)
+      remoteViewport.place(in: b, panelSize: bounds.size)
+      remoteViewport.layer.cornerRadius = 0
       miniCard.frame = b
       miniCard.layer.cornerRadius = panel.layer.cornerRadius
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
       cardGradient.frame = b
-      CATransaction.commit()
       layoutCard(in: b, avatar: cardAvatar, caption: cardCaption, border: cardBorder)
       return
     }
     let safe = mini ? b : panel.convert(area, from: self).intersection(b)
     guard !safe.isNull, !safe.isEmpty else { return }
-    let (primary, secondary) = localPrimary ? (localVideo, remoteVideo) : (remoteVideo, localVideo)
+    let (primary, secondary) = localPrimary ? (localViewport, remoteViewport) : (remoteViewport, localViewport)
     panel.sendSubviewToBack(primary)
     panel.insertSubview(primaryPlaceholder, aboveSubview: primary)
     panel.insertSubview(shade, aboveSubview: primaryPlaceholder)
     waitingBackground.frame = b
-    primary.frame = b
     primaryPlaceholder.frame = b
-    let avatarScale = min(100, b.width, b.height) / 180
-    primaryAvatar.bounds.size = CGSize(width: 259 * avatarScale, height: 259 * avatarScale)
-    primaryAvatar.center = CGPoint(x: b.midX, y: b.midY + 15.5 * avatarScale)
+    // The local viewfinder follows the handset. The remote stream stays
+    // upright to the viewer, independent of the manual controls' rotation.
+    let remoteTurns = mini ? 0 : displayOrientation.relativeTurns(
+      interface: window?.windowScene?.interfaceOrientation ?? .portrait, panelTurns: panelTurns)
+    placeServicePortrait(primaryAvatar, center: CGPoint(x: b.midX, y: b.midY),
+                         scale: min(100, b.width, b.height) / 180, quarterTurns: remoteTurns)
     primary.layer.cornerRadius = 0
     // The portrait artboard is 375 × 812. Keep its top bar clear of taller sensor housings.
     let compact = safe.height < 400
-    let headerTop = max(safe.minY + 4, compact ? 4 : min(54, b.height * 54 / 812))
+    // The 750px design shares y=132 for the icon, clock digits, and quality
+    // selector. Move the entire row below a notch, excluding the caption.
+    let rowCenter = max(safe.minY + 22, compact ? 22 : 66)
+    let headerTop = rowCenter - 12
     let singleRow = !waiting && safe.height < 400 && safe.width >= 420
     let controlHeight: CGFloat = compact ? 64 : 83
     let rowSpacing: CGFloat = compact ? 4 : 18
@@ -605,41 +811,43 @@ final class HostCallOverlay: UIView {
       callCardSize(width: safe.width - trailing, height: controlsTop - sideY - 4)
     let sideWidth = sideSize.width
     let sideFrame = CGRect(origin: CGPoint(x: safe.maxX - sideWidth - trailing, y: sideY), size: sideSize)
-    secondary.frame = sideFrame
+    localViewport.place(in: localPrimary ? b : sideFrame, panelSize: b.size, quarterTurns: -panelTurns)
+    remoteViewport.place(in: localPrimary ? sideFrame : b, panelSize: b.size, quarterTurns: remoteTurns)
     let cardScale = sideWidth / 84
     secondary.layer.cornerRadius = mini ? 8 : 20 * cardScale
     insetPlaceholder.frame = sideFrame
     let userBounds = localPrimary ? b : insetPlaceholder.bounds
     let avatarSize = min(localPrimary ? 100 : 58 * cardScale, userBounds.width, userBounds.height)
     localAvatar.bounds.size = CGSize(width: avatarSize, height: avatarSize)
-    localAvatar.center = CGPoint(x: userBounds.midX, y: localPrimary ? userBounds.midY : 64 * cardScale)
+    localAvatar.center = CGPoint(x: userBounds.midX, y: userBounds.midY)
     localAvatar.layer.cornerRadius = avatarSize / 2
     insetChrome.frame = sideFrame
     insetPlaceholder.layer.cornerRadius = 20 * cardScale
     insetChrome.layer.cornerRadius = 20 * cardScale
-    layoutCard(in: insetChrome.bounds, avatar: insetAvatar, caption: insetTime, border: insetBorder)
+    layoutCard(in: insetChrome.bounds, avatar: insetAvatar, border: insetBorder, quarterTurns: remoteTurns)
     shade.frame = b
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
     gradient.frame = shade.bounds
     insetGradient.frame = insetPlaceholder.bounds
     primaryBackground.frame = b
-    CATransaction.commit()
-    let inset: CGFloat = 12
-    let clockWidth = min(169, max(0, safe.width - 140))
-    let buttonTop = max(safe.minY, headerTop - 10)
-    modeButton.frame = CGRect(x: safe.minX + inset, y: buttonTop, width: 44, height: 44)
-    qualityButton.frame = CGRect(x: safe.maxX - inset - 70, y: buttonTop, width: 70, height: 44)
+    let buttonTop = rowCenter - 22
+    modeButton.frame = CGRect(x: safe.minX + 5, y: buttonTop, width: 44, height: 44)
+    qualityButton.frame = CGRect(x: safe.maxX - 77, y: buttonTop, width: 70, height: 44)
+    let room = min(b.midX - modeButton.frame.maxX, qualityButton.frame.minX - b.midX)
+    let clockWidth = min(169, max(0, room * 2))
+    timeLabel.frame = CGRect(x: b.midX - clockWidth / 2, y: headerTop, width: clockWidth, height: 24)
+    timeCaption.frame = timeLabel.frame.offsetBy(dx: 0, dy: 26)
     qualityBackdrop.frame = b
+    let inset: CGFloat = 8
     let menuWidth = min(120, max(0, safe.width - inset * 2))
-    let menuHeight = min(96, safe.height)
-    let headerBottom = (b.height < 400 ? safe.minY : max(44, safe.minY)) + min(60, b.height / 3)
+    let menuHeight = min(106, safe.height)
+    let headerBottom = qualityButton.frame.maxY + 3.5
     qualityMenu.frame = CGRect(x: safe.maxX - inset - menuWidth, y: min(headerBottom, safe.maxY - menuHeight),
                                width: menuWidth, height: menuHeight)
     sd.frame = CGRect(x: 0, y: 0, width: menuWidth, height: menuHeight / 2)
     hd.frame = sd.frame.offsetBy(dx: 0, dy: sd.frame.height)
-    timeLabel.frame = CGRect(x: safe.midX - clockWidth / 2, y: headerTop, width: clockWidth, height: 24)
-    timeCaption.frame = CGRect(x: safe.midX - clockWidth / 2, y: headerTop + 26, width: clockWidth, height: 24)
+    qualityDivider.frame = CGRect(x: 20, y: hd.frame.minY - 0.5, width: max(0, menuWidth - 40), height: 0.5)
+    cameraToast.bounds.size = CGSize(width: min(safe.width, cameraToast.intrinsicContentSize.width + 28), height: 38)
+    cameraToast.center = CGPoint(x: safe.midX, y: safe.midY)
     let columns: CGFloat = singleRow ? 6 : 3
     let column = min(safe.width / columns, 109)
     let directionText = safe.width > safe.height ? "切换竖屏" : "切换横屏"
@@ -659,17 +867,20 @@ final class HostCallOverlay: UIView {
         let cancelY = min(b.maxY - (compact ? cancelHeight + 4 : 143), safe.maxY - cancelHeight - 2)
         end.frame = CGRect(x: safe.midX - column / 2, y: cancelY, width: column, height: cancelHeight)
         let avatarTop = max(headerTop + 44, b.height * 250 / 812)
-        let avatarSide = min(100, max(0, (cancelY - avatarTop - 25) * 0.58))
+        let labelWidth = max(0, min(safe.width - 24, 216))
+        let textHeight = waitingLabel.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude)).height
+        let labelHeight = ceil(textHeight / waitingLineHeight) * waitingLineHeight
+        let gap: CGFloat = compact ? 8 : 20
+        let available = cancelY - avatarTop
+        // Keep the queue message above Cancel even on short screens.
+        let avatarSide = max(0, min(100, (available - 25) * 0.58, available - gap - labelHeight))
         // The export includes the shadow around the 200px avatar group.
         let imageSide = avatarSide * 259 / 200
         avatar.bounds.size = CGSize(width: imageSide, height: imageSide)
-        avatar.center = CGPoint(x: safe.midX, y: avatarTop + avatarSide / 2)
-        let labelWidth = max(0, min(safe.width - 24, 187.5))
-        let labelY = avatarTop + avatarSide + (compact ? 8 : 20)
-        let maxLabelHeight = max(0, cancelY - labelY)
-        let textHeight = waitingLabel.sizeThatFits(CGSize(width: labelWidth, height: .greatestFiniteMagnitude)).height
+        avatar.center = CGPoint(x: safe.midX, y: max(avatarTop + avatarSide / 2, safe.minY + imageSide / 2))
+        let labelY = avatarTop + avatarSide + gap
         waitingLabel.frame = CGRect(x: safe.midX - labelWidth / 2, y: labelY, width: labelWidth,
-                                    height: min(maxLabelHeight, ceil(textHeight / 18) * 18))
+                                    height: min(max(0, cancelY - labelY), labelHeight))
       } else {
         for (index, button) in [mic, speaker, camera, orientation, end, flip].enumerated() {
           let col = singleRow ? index : index % 3

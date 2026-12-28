@@ -104,6 +104,8 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         val channel: String, var token: String, val uid: Int, var result: MethodChannel.Result?,
         val peer: PeerSubscription, val facing: String?, val quality: String?, val hostEpoch: Long,
         val audio: CallAudio, var requestCode: Int = 0, var ownsProcessEngine: Boolean = false) {
+        var previewShape: VideoShape? = null
+        var peerShape: VideoShape? = null
         var phoneState = PhoneCallState.UNKNOWN
         var lastDismissedRingAt = -1L
         val phoneAudio = PhoneAudioSettings()
@@ -562,7 +564,23 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             Log.i("CustomerRtcDiag", message)
         }
     }
+    private fun updateVideoLayout(s: Session) {
+        hostWindow?.updateVideoLayout(s.id, s.previewShape, s.peerShape)
+    }
+
     private fun handler(s: Session) = object : IRtcEngineEventHandler() {
+        override fun onVideoSizeChanged(source: Constants.VideoSourceType, uid: Int, width: Int,
+                                        height: Int, rotation: Int) = callback(s) {
+            val shape = VideoShape.fromFrame(width, height, rotation) ?: return@callback
+            when {
+                uid == 0 && source == Constants.VideoSourceType.VIDEO_SOURCE_CAMERA_PRIMARY -> s.previewShape = shape
+                uid == s.remote -> s.peerShape = shape
+                else -> return@callback
+            }
+            mediaDiagnostic(s, "videoSize local=${uid == 0} size=${width}x$height rotation=$rotation")
+            updateVideoLayout(s)
+        }
+
         override fun onRemoteVideoStateChanged(uid: Int, state: Int, reason: Int, elapsed: Int) = callback(s) {
             if (s.remote == uid) {
                 mediaDiagnostic(s, "remoteState state=$state reason=$reason")
@@ -648,13 +666,25 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         }
         override fun onUserOffline(uid: Int, reason: Int) = callback(s) {
             if (s.remote == uid) {
+                s.peerShape = null
                 s.peer.left(uid)
                 bindVideos()
                 emit(s, "remoteLeft", mapOf("uid" to unsigned(uid)))
             }
         }
+        override fun onFirstLocalVideoFrame(source: Constants.VideoSourceType, width: Int, height: Int,
+                                            elapsed: Int) = callback(s) {
+            if (source == Constants.VideoSourceType.VIDEO_SOURCE_CAMERA_PRIMARY) {
+                s.previewShape = VideoShape.firstFrame(s.previewShape, width, height)
+                updateVideoLayout(s)
+            }
+        }
         override fun onFirstRemoteVideoFrame(uid: Int, width: Int, height: Int, elapsed: Int) = callback(s) {
-            if (s.remote == uid) emit(s, "remoteVideo", mapOf("uid" to unsigned(uid)))
+            if (s.remote == uid) {
+                s.peerShape = VideoShape.firstFrame(s.peerShape, width, height)
+                updateVideoLayout(s)
+                emit(s, "remoteVideo", mapOf("uid" to unsigned(uid)))
+            }
         }
         override fun onConnectionStateChanged(state: Int, reason: Int) = callback(s) {
             val name = when (state) {
@@ -1148,6 +1178,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             else emit(s, "videoBindingError", mapOf("role" to role, "details" to errorDetails("rebindVideo", "retryOperation", code)))
         }
         val window = hostWindow?.takeIf { presentation["sessionId"] == s.id && presentation["probe"] != true }
+        if (window != null) updateVideoLayout(s)
         fun target(role: String): View? = if (window != null) {
             if (role == "local") window.local else window.remote
         } else videos.lastOrNull { !it.probe && it.role == role }?.view

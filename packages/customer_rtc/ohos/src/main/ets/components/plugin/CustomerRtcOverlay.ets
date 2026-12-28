@@ -1,7 +1,8 @@
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
+import { sensor } from '@kit.SensorServiceKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { Constants } from '@shengwang/rtc-full';
-import { CustomerRtcHost, HostSnapshot, monotonicMs } from './HostPresentation';
+import { CustomerRtcHost, HostSnapshot, monotonicMs, remoteViewingAngle, VideoPlacement } from './HostPresentation';
 
 @Component
 struct HostVideo {
@@ -30,6 +31,15 @@ export struct CustomerRtcOverlay {
   @State private insetY: number = 0;
   @State private now: number = monotonicMs();
   @State private qualityMenuOpen: boolean = false;
+  @State private localAspect: number = 0;
+  @State private remoteAspect: number = 0;
+  @State private landscapeSide: number = 90;
+  @State private heldAngle: number = Number.NaN;
+  @State private displayAngle: number = 0;
+  private onGravity?: (data: sensor.GravityResponse) => void;
+  private onDisplay?: () => void;
+  @State private cameraNotice: boolean = false;
+  private cameraNoticeTimer?: number;
   private clock: number = -1;
   @State private weakNotice: string = '';
   private noticeTimer?: number;
@@ -73,6 +83,7 @@ export struct CustomerRtcOverlay {
         }
       }
     }
+    this.onDisplay?.();
     this.systemBottom = systemBottom;
     this.insetX = left; this.insetY = top;
     this.widthVp = Math.max(0, right - left); this.heightVp = Math.max(0, bottom - top);
@@ -94,6 +105,10 @@ export struct CustomerRtcOverlay {
     }
     this.ticket = CustomerRtcHost.shared.attach((state: HostSnapshot) => {
       if (this.state.sessionId !== state.sessionId) {
+        this.stopRemoteTracking();
+        this.landscapeSide = 90;
+        this.heldAngle = Number.NaN;
+        this.displayAngle = 0;
         this.miniDragged = false;
         this.x = 8; this.y = 24;
       }
@@ -101,20 +116,100 @@ export struct CustomerRtcOverlay {
           state.probe || !state.showsCallSurface || state.phase === 'ending') {
         this.qualityMenuOpen = false;
       }
+      if (this.state.sessionId !== state.sessionId || state.mode !== 'full' || state.phase === 'ending' ||
+          !state.showsCallSurface || state.cameraEnabled) { this.clearCameraNotice(); }
+      this.localAspect = CustomerRtcHost.shared.localAspect;
+      this.remoteAspect = CustomerRtcHost.shared.remoteAspect;
       this.updateWeakNotice(state);
       this.state = state;
+      this.syncRemoteTracking(state);
+      this.updateLandscapeSide();
       this.updateClock();
     }, this.hostWindow);
   }
   aboutToDisappear(): void {
+    this.stopRemoteTracking();
     this.qualityMenuOpen = false;
     this.stopClock();
+    this.clearCameraNotice();
     this.updateWeakNotice(new HostSnapshot());
     try { this.hostWindow?.off('avoidAreaChange', this.onInsets); } catch (_) {}
     this.hostWindow = undefined;
     CustomerRtcHost.shared.detach(this.ticket);
   }
   private mini(): boolean { return this.state.mode === 'mini'; }
+  private syncRemoteTracking(state: HostSnapshot): void {
+    // A remote avatar replaces the video when the peer turns off their camera.
+    if (!state.sessionId || state.mode !== 'full' || !state.showsCallSurface || state.probe ||
+        state.admissionPending || state.phase === 'ending' || CustomerRtcHost.shared.isBackground) {
+      this.stopRemoteTracking();
+      return;
+    }
+    if (this.onGravity) { return; }
+    const listener = (data: sensor.GravityResponse): void => {
+      if (this.onGravity !== listener) { return; }
+      const next = remoteViewingAngle(data.x, data.y, this.heldAngle);
+      if (Number.isFinite(next) && this.heldAngle !== next) {
+        this.heldAngle = next;
+        this.updateLandscapeSide();
+      }
+    };
+    this.onGravity = listener;
+    try {
+      sensor.on(sensor.SensorId.GRAVITY, listener);
+    } catch (_) {
+      this.onGravity = undefined;
+      return;
+    }
+    const update = (): void => {
+      if (this.onGravity !== listener) { return; }
+      try {
+        const id = this.hostWindow?.getWindowProperties().displayId;
+        const screen = id === undefined ? display.getDefaultDisplaySync() : display.getDisplayByIdSync(id);
+        this.displayAngle = screen.rotation * 90;
+        this.updateLandscapeSide();
+      } catch (_) { /* Keep the last known angle during a display handoff. */ }
+    };
+    update();
+    try {
+      display.on('change', update);
+      this.onDisplay = update;
+    } catch (_) { /* A locked display does not require change notifications. */ }
+  }
+  private stopRemoteTracking(): void {
+    const listener = this.onGravity;
+    const update = this.onDisplay;
+    this.onGravity = undefined;
+    this.onDisplay = undefined;
+    if (listener) { try { sensor.off(sensor.SensorId.GRAVITY, listener); } catch (_) {} }
+    if (update) { try { display.off('change', update); } catch (_) {} }
+  }
+  private viewingAngle(): number {
+    // OHOS reports rotation 3 when the device top points left (+90°).
+    // With no stable sample yet, stay upright in the current window.
+    return Number.isFinite(this.heldAngle) ? (this.heldAngle + this.displayAngle + 540) % 360 - 180 : 0;
+  }
+  private updateLandscapeSide(): void {
+    if (!this.state.requestedLandscape) { this.landscapeSide = 90; return; }
+    const angle = this.viewingAngle();
+    if (Math.abs(angle) === 90) { this.landscapeSide = angle; }
+  }
+  private landscapeMode(): boolean {
+    return this.state.requestedLandscape ?? (this.viewportWidth > this.viewportHeight);
+  }
+  private panelAngle(): number {
+    if (this.mini() || this.state.requestedLandscape === undefined ||
+      this.state.requestedLandscape === (this.viewportWidth > this.viewportHeight)) { return 0; }
+    if (this.state.requestedLandscape) { return this.landscapeSide; }
+    return this.displayAngle === 90 ? 90 : -90;
+  }
+  private streamAngle(role: string): number {
+    if (this.mini()) { return 0; }
+    // The SDK owns the local camera's orientation. Only the remote image
+    // needs the viewer's direction. Both cancel the surrounding panel turn.
+    const target = role === 'local' ? 0 : this.viewingAngle();
+    return (target - this.panelAngle() + 540) % 360 - 180;
+  }
   private label(): string {
     if (this.state.restartRequired) { return '请退出并重新打开 App'; }
     if (this.state.errorCode === 'cleanupFailed') { return '通话尚未结束，请重试'; }
@@ -147,22 +242,28 @@ export struct CustomerRtcOverlay {
     }
   }
   private panelWidth(): number {
-    return this.mini() ? Math.min(this.state.compactCard ? 84 : 190, this.widthVp) : (this.state.rotated ? this.heightVp : this.widthVp);
+    return this.mini() ? Math.min(this.state.compactCard ? 84 : 190, this.widthVp) : (this.panelAngle() !== 0 ? this.heightVp : this.widthVp);
   }
   private panelHeight(): number {
-    return this.mini() ? Math.min(this.state.compactCard ? 150 : 250, this.heightVp) : (this.state.rotated ? this.widthVp : this.heightVp);
+    return this.mini() ? Math.min(this.state.compactCard ? 150 : 250, this.heightVp) : (this.panelAngle() !== 0 ? this.widthVp : this.heightVp);
   }
   // The media canvas includes the system bars. Interactive controls and the
   // floating inset use the intersection with the window's reported safe area.
   private canvasWidth(): number {
-    return this.mini() ? this.panelWidth() : (this.state.rotated ? this.viewportHeight : this.viewportWidth);
+    return this.mini() ? this.panelWidth() : (this.panelAngle() !== 0 ? this.viewportHeight : this.viewportWidth);
   }
   private canvasHeight(): number {
-    return this.mini() ? this.panelHeight() : (this.state.rotated ? this.viewportWidth : this.viewportHeight);
+    return this.mini() ? this.panelHeight() : (this.panelAngle() !== 0 ? this.viewportWidth : this.viewportHeight);
   }
-  private safeX(): number { return this.mini() ? 0 : (this.state.rotated ? this.insetY : this.insetX); }
+  private safeX(): number {
+    if (this.mini()) { return 0; }
+    if (this.panelAngle() === 0) { return this.insetX; }
+    return this.panelAngle() < 0 ? this.viewportHeight - this.insetY - this.heightVp : this.insetY;
+  }
   private safeY(): number {
-    return this.mini() ? 0 : (this.state.rotated ? this.viewportWidth - this.insetX - this.widthVp : this.insetY);
+    if (this.mini()) { return 0; }
+    if (this.panelAngle() === 0) { return this.insetY; }
+    return this.panelAngle() < 0 ? this.insetX : this.viewportWidth - this.insetX - this.widthVp;
   }
   private secondaryWidth(): number {
     if (this.state.compactCard) { return this.panelWidth(); }
@@ -196,7 +297,26 @@ export struct CustomerRtcOverlay {
     return this.insetY + this.clamp(y, room);
   }
   private send(action: string): void {
-    CustomerRtcHost.shared.action(this.ticket, this.state.sessionId, action);
+    CustomerRtcHost.shared.action(this.ticket, this.state.sessionId, action,
+      action === 'toggleOrientation' ? !this.landscapeMode() : undefined);
+  }
+  private clearCameraNotice(): void {
+    if (this.cameraNoticeTimer !== undefined) {
+      clearTimeout(this.cameraNoticeTimer);
+      this.cameraNoticeTimer = undefined;
+    }
+    this.cameraNotice = false;
+  }
+  private tapControl(action: string): void {
+    if (!this.controlEnabled(action)) { return; }
+    if (action === 'switchCamera' && !this.state.cameraEnabled) {
+      if (!this.cameraNotice) {
+        this.cameraNotice = true;
+        this.cameraNoticeTimer = setTimeout(() => this.clearCameraNotice(), 1800);
+      }
+      return;
+    }
+    this.send(action);
   }
   private endLabel(): string {
     if (this.state.errorCode === 'cleanupFailed' && !this.state.restartRequired) { return '再次挂断'; }
@@ -224,14 +344,13 @@ export struct CustomerRtcOverlay {
       case 'toggleSpeaker': return this.speakerLabel();
       case 'toggleCamera':
         return this.state.cameraCaptureFailed ? '摄像头异常' : (this.state.cameraEnabled ? '摄像头已开' : '摄像头已关');
-      case 'toggleOrientation': return this.panelWidth() > this.panelHeight() ? '切换竖屏' : '切换横屏';
+      case 'toggleOrientation': return this.landscapeMode() ? '切换竖屏' : '切换横屏';
       case 'switchCamera': return '翻转摄像头';
       default: return this.endLabel();
     }
   }
   private controlEnabled(action: string): boolean {
     if (action === 'toggleOrientation') { return this.state.canToggleOrientation; }
-    if (action === 'switchCamera') { return this.state.canControl && this.state.cameraEnabled; }
     if (action === 'hangup') {
       return !this.state.restartRequired && (this.state.phase !== 'ending' || this.state.errorCode === 'cleanupFailed');
     }
@@ -258,11 +377,11 @@ export struct CustomerRtcOverlay {
     }.width(this.controlsWidth() / 3).alignItems(HorizontalAlign.Center)
       .enabled(this.controlEnabled(action)).accessibilityText(this.controlLabel(action))
       .stateStyles({
-        normal: { .opacity(1) },
+        normal: { .opacity(action === 'switchCamera' && !this.state.cameraEnabled ? 0.52 : 1) },
         pressed: { .opacity(0.72) },
         disabled: { .opacity(0.52) }
       })
-      .onClick(() => this.send(action))
+      .onClick(() => this.tapControl(action))
   }
   @Builder
   endControl() {
@@ -276,9 +395,9 @@ export struct CustomerRtcOverlay {
     // The subwindow can still be zero-sized when the builder runs. Read the
     // panel size in the image attributes so ArkUI tracks subsequent resizes.
     Image($r('app.media.service_avatar'))
-      .width(fixedDiameter ?? this.serviceAvatarDiameter())
-      .height(fixedDiameter ?? this.serviceAvatarDiameter())
-      .scale({ x: 1.295, y: 1.295 }).objectFit(ImageFit.Contain).accessibilityText('客服头像')
+      .width((fixedDiameter ?? this.serviceAvatarDiameter()) * 1.295)
+      .height((fixedDiameter ?? this.serviceAvatarDiameter()) * 1.295)
+      .objectFit(ImageFit.Contain).accessibilityText('客服头像')
   }
   @Builder
   personalAvatar(diameter: number) {
@@ -296,26 +415,29 @@ export struct CustomerRtcOverlay {
   @Builder
   waiting() {
     Stack({ alignContent: Alignment.Center }) {
-      Column({ space: 20 }) {
+      // Reserve the entire 259px export instead of scaling beyond a clipped
+      // 200px box. Split the extra margin evenly to keep the queue label fixed.
+      Column({ space: 20 - this.serviceAvatarDiameter() * 0.1475 }) {
         this.avatar()
-        Text(this.state.queueLabel || '等待坐席接听，请稍等…').fontSize(13).lineHeight(18).fontColor(Color.White)
-          .textAlign(TextAlign.Center).width(Math.min(187.5, this.panelWidth() * 0.86))
-      }.position({ x: '50%', y: this.panelHeight() < 360 ? 48 : Math.max(54,this.viewportHeight * 250 / 812 - this.insetY) })
+        Text(this.state.queueLabel || '等待坐席接听，请稍等…').fontSize(15).lineHeight(21).fontColor(Color.White)
+          .textAlign(TextAlign.Center).width(Math.min(216, this.panelWidth() * 0.86))
+      }.position({ x: '50%', y: (this.panelHeight() < 360 ? 48 : Math.max(54, this.viewportHeight * 250 / 812 - this.insetY))
+        - this.serviceAvatarDiameter() * 0.1475 })
         .markAnchor({ x: '50%', y: 0 })
       Column() { this.endControl() }.position({ x: '50%', y: this.panelHeight() - this.controlBottom() })
         .markAnchor({ x: '50%', y: '100%' })
     }.width('100%').height('100%')
   }
   private headerTop(): number {
-    const height = this.state.rotated ? this.viewportWidth : this.viewportHeight;
-    const safeTop = this.state.rotated ? this.viewportWidth - this.widthVp - this.insetX : this.viewportY + this.insetY;
+    const height = this.panelAngle() !== 0 ? this.viewportWidth : this.viewportHeight;
+    const safeTop = this.panelAngle() !== 0 ? this.safeY() : this.viewportY + this.insetY;
     return height < 400 ? 0 : Math.max(0, 44 - safeTop);
   }
   @Builder
   qualityItem(label: string, quality: string) {
     Button(label, { type: ButtonType.Normal })
-      .width('100%').height(48).padding(0).backgroundColor(Color.White)
-      .fontSize(14).fontColor(this.state.quality === quality ? '#008781' : '#22292A')
+      .width('100%').height(53).padding(0).backgroundColor(Color.White)
+      .fontSize(15).fontColor(this.state.quality === quality ? '#008781' : '#22292A')
       .fontWeight(this.state.quality === quality ? 600 : 400)
       .accessibilitySelected(this.state.quality === quality)
       .onClick(() => {
@@ -331,14 +453,18 @@ export struct CustomerRtcOverlay {
     Stack().width('100%').height('100%').backgroundColor(Color.Transparent)
       .accessibilityLevel('no').hitTestBehavior(HitTestMode.Block)
       .onClick(() => { this.qualityMenuOpen = false; })
-    Column() {
-      this.qualityItem('标清', 'sd')
-      this.qualityItem('高清', 'hd')
+    Stack({ alignContent: Alignment.Center }) {
+      Column() {
+        this.qualityItem('标清', 'sd')
+        this.qualityItem('高清', 'hd')
+      }.width('100%')
+      Divider().strokeWidth(0.5).color('#12000000').width(Math.max(0, Math.min(120, this.panelWidth()) - 40))
+        .hitTestBehavior(HitTestMode.None)
     }.width(Math.min(120, this.panelWidth())).backgroundColor(Color.White)
-      .borderRadius(16).clip(true).shadow({ radius: 4, offsetY: 2, color: '#33000000' })
+      .borderRadius(20).clip(true).shadow({ radius: 4, offsetY: 2, color: '#33000000' })
       .position({
         x: Math.max(0, this.panelWidth() - 132),
-        y: Math.min(this.headerTop() + Math.min(60, this.panelHeight() / 3), Math.max(0, this.panelHeight() - 96))
+        y: Math.min(this.headerTop() + Math.min(60, this.panelHeight() / 3), Math.max(0, this.panelHeight() - 106))
       })
   }
   @Builder
@@ -369,7 +495,8 @@ export struct CustomerRtcOverlay {
     }
     Row() {
       Button() {
-        Image($r('app.media.call_minimize')).width(24).height(24).colorFilter(this.whiteIcon)
+        Image(this.state.showsCallSurface ? $r('app.media.call_minimize_connected') : $r('app.media.call_minimize_wait'))
+          .width(24).height(24).colorFilter(this.whiteIcon)
       }.type(ButtonType.Circle).backgroundColor(Color.Transparent).width(44).height(44).accessibilityText('缩小窗口').onClick(() => this.send('minimize'))
       Blank()
       if (this.state.showsCallSurface && !this.state.probe) {
@@ -382,13 +509,20 @@ export struct CustomerRtcOverlay {
         }.width(84).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText('选择清晰度')
           .enabled(this.state.canControl).onClick(() => { this.qualityMenuOpen = true; })
       }
-    }.width('100%').position({x: 0, y: this.headerTop()})
+    }.width('100%').height(44).alignItems(VerticalAlign.Center).position({x: 0, y: this.headerTop()})
     if (this.state.showsCallSurface) {
-      Column() {
+      Column({ space: 2 }) {
         Text(this.state.connectedDurationMs >= 0 ? this.state.durationLabel(this.now) :
           (this.state.probe ? '窗口测试 · 无媒体' : '媒体预览')).fontColor(Color.White).fontSize(17).fontWeight(FontWeight.Medium)
-        if (this.state.connectedDurationMs >= 0) { Text('通话时长').fontColor(Color.White).fontSize(13) }
-      }.position({ x: '50%', y: this.state.rotated ? 4 : Math.max(4, 54 - this.insetY) }).markAnchor({x: '50%', y: 0})
+          .height(24).textAlign(TextAlign.Center).maxLines(1)
+        if (this.state.connectedDurationMs >= 0) {
+          Text('通话时长').height(24).fontColor(Color.White).fontSize(13).textAlign(TextAlign.Center)
+        }
+      }.alignItems(HorizontalAlign.Center)
+        // Full-media midpoint, even if the notch and navigation insets differ.
+        // The 24vp time row shares the 44vp controls' centre. Caption is separate.
+        .position({ x: this.canvasWidth() / 2 - this.safeX(), y: this.headerTop() + 10 })
+        .markAnchor({x: '50%', y: 0}).hitTestBehavior(HitTestMode.None)
     }
     if (this.hasNotice()) {
       Row() {
@@ -398,9 +532,14 @@ export struct CustomerRtcOverlay {
         } else if (this.state.bindingFailed && this.state.canControl) {
           Button('恢复画面').fontSize(13).onClick(() => this.send('rebindVideo'))
         }
-      }.padding(5).backgroundColor('#BA383431').borderRadius(8).position({ x: '50%', y: 49 }).markAnchor({x: '50%', y: 0})
+      }.padding(5).backgroundColor('#BA383431').borderRadius(8).position({ x: '50%', y: this.headerTop() + 64 }).markAnchor({x: '50%', y: 0})
     }
     if (this.qualityMenuOpen) { this.qualityMenu() }
+    if (this.cameraNotice) {
+      Text('摄像头已关闭，无法翻转').fontColor(Color.White).fontSize(14)
+        .padding({ left: 16, right: 16, top: 10, bottom: 10 }).borderRadius(18).backgroundColor('#DD283332')
+        .position({ x: '50%', y: '50%' }).markAnchor({ x: '50%', y: '50%' }).hitTestBehavior(HitTestMode.None)
+    }
   }
   private startMiniDrag(): void {
     this.originX = this.panelX() - this.insetX;
@@ -426,10 +565,26 @@ export struct CustomerRtcOverlay {
   private cardAvatarScale(): number {
     return Math.min(58, this.cardWidth() * 0.7, this.cardHeight() * 0.5) / 180;
   }
+  private portraitScale(inset: boolean): number {
+    return inset ? this.cardAvatarScale() : this.serviceAvatarDiameter() / 200;
+  }
+  @Builder
+  remotePortrait(inset: boolean) {
+    // The face centre is 15.5 source pixels above the asset centre. Translate
+    // inside the rotating square to keep the optical centre still on every turn.
+    Stack({ alignContent: Alignment.Center }) {
+      Image($r('app.media.service_avatar')).width(180 * this.portraitScale(inset)).aspectRatio(1)
+        .scale({ x: 259 / 180, y: 259 / 180 }).objectFit(ImageFit.Contain)
+        .translate({ y: 15.5 * this.portraitScale(inset) }).accessibilityText('客服头像')
+    }.width(180 * this.portraitScale(inset)).height(180 * this.portraitScale(inset))
+      .rotate({ angle: this.streamAngle('remote') })
+  }
+  private cardCenterY(): number {
+    // Only the floating mini card reserves space for a footer.
+    return this.cardHeight() * (this.mini() ? 64 / 150 : 0.5) - 1.5;
+  }
   private cardCaption(): string {
-    if (!this.mini()) {
-      return this.state.displayDurationMs >= 0 ? this.state.durationLabel(this.now) : '';
-    }
+    if (!this.mini()) { return ''; }
     if (this.state.timedCard) { return this.state.durationLabel(this.now); }
     if (this.state.probe) { return '无媒体测试'; }
     return '等待接听';
@@ -441,19 +596,18 @@ export struct CustomerRtcOverlay {
         if (this.state.cardAvatarRole === 'local') {
           Stack() { this.personalAvatar(180 * this.cardAvatarScale()) }
             .width(180 * this.cardAvatarScale()).height(180 * this.cardAvatarScale())
-            .position({ x: '50%', y: this.cardHeight() * 64 / 150 - 1.5 })
+            .position({ x: '50%', y: this.cardCenterY() })
             .markAnchor({ x: '50%', y: '50%' })
         } else if (this.state.cardAvatarRole === 'remote') {
-          Image($r('app.media.service_avatar')).width(180 * this.cardAvatarScale()).aspectRatio(1)
-            .scale({ x: 259 / 180, y: 259 / 180 }).objectFit(ImageFit.Contain).accessibilityLevel('no')
-            .position({ x: '50%', y: this.cardHeight() * 64 / 150 - 1.5 + 15.5 * this.cardAvatarScale() })
+          Stack() { this.remotePortrait(true) }
+            .position({ x: '50%', y: this.cardCenterY() })
             .markAnchor({ x: '50%', y: '50%' })
         }
-        if (this.mini() || this.state.miniElapsedMs >= 0 || this.state.connectedDurationMs >= 0) {
+        if (this.mini()) {
           Text(this.cardCaption()).width('100%').height(Math.min(28, this.cardHeight()))
             .fontSize(14).fontWeight(FontWeight.Medium).fontColor(Color.White).maxLines(1)
             .textAlign(TextAlign.Center)
-            .backgroundColor(!this.mini() || this.state.timedCard || this.state.probe ? '#6609403D' : '#66455353')
+            .backgroundColor(this.state.timedCard || this.state.probe ? '#6609403D' : '#66455353')
             .position({ x: 0, y: '100%' }).markAnchor({ x: 0, y: '100%' })
         }
       }.width(Math.max(0, this.cardWidth() - 3)).height(Math.max(0, this.cardHeight() - 3))
@@ -490,10 +644,23 @@ export struct CustomerRtcOverlay {
       }.height(42)
     }.width('100%').height('100%')
   }
+  private placement(role: string): VideoPlacement {
+    return new VideoPlacement(role === 'local' ? this.localAspect : this.remoteAspect,
+      this.canvasWidth(), this.canvasHeight(),
+      this.isInset(role) ? this.secondaryWidth() : this.canvasWidth(),
+      this.isInset(role) ? this.secondaryHeight() : this.canvasHeight(),
+      this.streamAngle(role));
+  }
   @Builder
   streamLayer(role: string, session: string) {
-    Stack() {
-      HostVideo({ role: role, session: session, ticket: this.ticket }).width('100%').height('100%')
+    Stack({ alignContent: Alignment.Center }) {
+      // Rotate within the clip. Keep the card, hit target and SDK bindings fixed.
+      Stack() {
+        HostVideo({ role: role, session: session, ticket: this.ticket }).width('100%').height('100%')
+      }.width(this.placement(role).width).height(this.placement(role).height)
+        .scale({ x: this.placement(role).scale, y: this.placement(role).scale })
+        .rotate({ angle: this.placement(role).angle })
+        .renderFit(RenderFit.RESIZE_COVER)
       if (this.state.showsCameraOffBackground(role) || (this.mini() && role === 'local' && !this.state.cameraEnabled)) {
         Stack({alignContent: Alignment.Center}) {
           if (this.state.showsCameraOffBackground(role)) {
@@ -503,7 +670,7 @@ export struct CustomerRtcOverlay {
           if (role === 'local') {
             this.personalAvatar(this.isInset(role) ? Math.min(58, this.secondaryWidth() * 0.7) : Math.min(100, this.panelHeight() * 0.19))
           } else {
-            this.avatar()
+            this.remotePortrait(false)
           }
         }.width('100%').height('100%').backgroundColor('#1D2626')
       }
@@ -511,7 +678,7 @@ export struct CustomerRtcOverlay {
       .height(this.isInset(role) ? this.secondaryHeight() : this.canvasHeight())
       .position({x: this.isInset(role) ? this.secondaryX() : 0, y: this.isInset(role) ? this.secondaryY() : 0})
       .opacity(this.state.compactCard && role === 'local' ? 0 : 1)
-      .borderRadius(this.isInset(role) ? (this.mini() ? 12 : 20) : 0).clip(true)
+      .borderRadius(this.state.compactCard ? 20 : (this.isInset(role) ? (this.mini() ? 12 : 20) : 0)).clip(true)
       .zIndex(this.isInset(role) ? 1 : 0).hitTestBehavior(HitTestMode.None)
   }
   @Builder
@@ -574,16 +741,17 @@ export struct CustomerRtcOverlay {
             }
             if (!this.mini() && this.state.canSwapVideo && this.state.showsCallSurface && !this.state.probe &&
                 !this.qualityMenuOpen) { this.swapTarget() }
-          }.width(this.canvasWidth()).height(this.canvasHeight()).backgroundColor('#1D2626')
+          }.width(this.canvasWidth()).height(this.canvasHeight())
+            .backgroundColor(this.state.compactCard ? Color.Transparent : '#1D2626')
             .borderRadius(this.state.compactCard ? 20 : (this.mini() ? 12 : 0)).clip(true)
-            .rotate({angle: !this.mini() && this.state.rotated ? 90 : 0})
+            .rotate({angle: this.panelAngle()})
             .position({ x: this.panelX(), y: this.panelY() })
         }, (session: string) => session)
         if (!this.mini()) {
-          if (this.state.rotated && this.insetY > 0) {
+          if (this.panelAngle() !== 0 && this.insetY > 0) {
             this.systemBarScrim(this.insetY, 0, 0, 180, false)
           }
-          if (this.state.rotated && this.systemBottom > 0) {
+          if (this.panelAngle() !== 0 && this.systemBottom > 0) {
             this.systemBarScrim(this.systemBottom, 0, this.viewportHeight - this.systemBottom - 8, 0, false)
           }
           if (this.insetX > 0) {
@@ -593,7 +761,7 @@ export struct CustomerRtcOverlay {
             this.systemBarScrim(this.viewportWidth - this.insetX - this.widthVp, this.insetX + this.widthVp - 8, 0, 270, true)
           }
         }
-        if (this.weakNotice) {
+        if (this.weakNotice && !this.cameraNotice) {
           Text(this.weakNotice).fontColor(Color.White).fontSize(14)
             .padding({left: 16, right: 16, top: 10, bottom: 10}).borderRadius(18).backgroundColor('#DD283332')
             .position({x: this.insetX + this.widthVp / 2, y: this.insetY + this.heightVp / 2})

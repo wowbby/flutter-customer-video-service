@@ -182,6 +182,19 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           this.reportAudioRoute(id, generation);
         }
       },
+      onVideoSizeChanged: (source, uid, width, height, rotation) => {
+        if (!this.current(id, generation)) { return; }
+        if (uid === 0 && source === Constants.VideoSourceType.CAMERA_PRIMARY) {
+          this.host.setVideoSize(id, true, width, height, rotation);
+        } else if (uid > 0 && uid === this.remoteUid) {
+          this.host.setVideoSize(id, false, width, height, rotation);
+        }
+      },
+      onFirstLocalVideoFrame: (source, width, height) => {
+        if (this.current(id, generation) && source === Constants.VideoSourceType.CAMERA_PRIMARY) {
+          this.host.setVideoSize(id, true, width, height, 0, true);
+        }
+      },
       onLocalVideoStateChanged: (source, state, reason) => {
         if (source === Constants.VideoSourceType.CAMERA_PRIMARY) {
           this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([['track', 'localVideo'], ['state', state], ['reason', reason]]));
@@ -273,6 +286,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       onUserOffline: (uid: number) => {
         if (!this.current(id, generation) || this.remoteUid !== uid) { return; }
         this.remoteUid = 0;
+        this.host.clearRemoteSize(id);
         // A departing UID can rejoin after we have selected another member.
         // The SDK may already have removed its streams; attempt both releases independently.
         try { this.engine?.muteRemoteAudioStream(uid, true); } catch (_) {}
@@ -280,8 +294,9 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         this.unbindRemote(uid);
         this.rtcEvent(id, generation, 'remoteLeft', new Map<string, Object>([['uid', uid]]));
       },
-      onFirstRemoteVideoFrame: (uid: number) => {
+      onFirstRemoteVideoFrame: (uid, width, height) => {
         if (this.current(id, generation) && this.remoteUid === uid) {
+          this.host.setVideoSize(id, false, width, height, 0, true);
           this.rtcEvent(id, generation, 'remoteVideo', new Map<string, Object>([['uid', uid]]));
         }
       },

@@ -204,6 +204,224 @@ void main() {
     }, variant: TargetPlatformVariant.only(platform));
   }
 
+  test(
+      'speaker feedback is immediate and accepts another tap before acknowledgement',
+      () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    final first = Completer<void>();
+    transport.handler = (method, args) async {
+      if (method == 'setSpeaker' && args['enabled'] == false) {
+        await first.future;
+      }
+      return null;
+    };
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    void tap() =>
+        transport.emit('presentationAction', id, {'action': 'toggleSpeaker'});
+    tap();
+    expect(lastPresentation()['speaker'], false);
+    expect(lastPresentation()['audioRoute'], 'speaker');
+    expect(lastPresentation()['canControl'], true);
+    expect(lastPresentation().containsKey('speakerPending'), isFalse);
+    expect(lastPresentation().containsKey('speakerTarget'), isFalse);
+    tap();
+    expect(lastPresentation()['speaker'], true);
+    expect(
+        transport.calls
+            .where((c) => c.$1 == 'setSpeaker')
+            .map((c) => c.$2['enabled']),
+        [false, true]);
+    await controller.setMuted(true);
+    // Android cancels the old command when the user changes their mind.
+    first.completeError(PlatformException(code: 'sdk_-1'));
+    await Future<void>.delayed(Duration.zero);
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    expect(lastPresentation()['speaker'], true);
+    expect(controller.speakerActive, isFalse);
+    expect(lastPresentation()['muted'], true);
+    expect(lastPresentation()['errorCode'], isNull);
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    expect(controller.speakerActive, isTrue);
+    expect(lastPresentation()['speaker'], true);
+  });
+
+  testWidgets(
+      'new speaker selection supersedes old route timeout and late results',
+      (tester) async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    await controller.toggleSpeaker();
+    await tester.pump(const Duration(milliseconds: 1200));
+    final second = Completer<void>();
+    transport.handler = (method, args) async {
+      if (method == 'setSpeaker' && args['enabled'] == false) {
+        await second.future;
+      }
+      return null;
+    };
+    final off = controller.toggleSpeaker();
+    expect(lastPresentation()['speaker'], false);
+    await controller.toggleSpeaker();
+    await tester.pump(const Duration(milliseconds: 400));
+    second.complete();
+    await off;
+    expect(lastPresentation()['speaker'], true);
+    expect(controller.state.media.speaker, true);
+    expect(controller.speakerActive, false);
+    await tester.pump(const Duration(seconds: 2));
+    expect(lastPresentation()['speaker'], false);
+    expect(lastPresentation()['canControl'], true);
+    await controller.hangup();
+  });
+
+  testWidgets('speaker timeout restores the port and ignores late success',
+      (tester) async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    final delayed = Completer<void>();
+    transport.handler = (method, args) async {
+      if (method == 'setSpeaker') await delayed.future;
+      return null;
+    };
+    final failed =
+        expectLater(controller.toggleSpeaker(), throwsA(isA<CallException>()));
+    expect(lastPresentation()['speaker'], false);
+    await tester.pump(const Duration(seconds: 2));
+    await failed;
+    expect(lastPresentation()['speaker'], true);
+    delayed.complete();
+    await tester.pump();
+    expect(lastPresentation()['speaker'], true);
+    expect(lastPresentation()['canControl'], true);
+    await controller.hangup();
+  });
+
+  test('wired takeover cancels a pending speaker change even before its reply',
+      () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    final delayed = Completer<void>();
+    transport.handler = (method, args) async {
+      if (method == 'setSpeaker') await delayed.future;
+      return null;
+    };
+    final first = controller.toggleSpeaker();
+    expect(lastPresentation()['speaker'], true);
+    transport.emit('audioRoute', id, {'route': 'wired'});
+    expect(lastPresentation()['audioRoute'], 'wired');
+    expect(lastPresentation()['speaker'], false);
+    delayed.completeError(PlatformException(code: 'sdk_-1'));
+    await first;
+    expect(lastPresentation()['errorCode'], isNull);
+    expect(controller.speakerDisplayActive, false);
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    expect(lastPresentation()['speaker'], false);
+  });
+
+  test('unknown route cannot confirm a switch away from a built-in output',
+      () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    await controller.toggleSpeaker();
+    transport.emit('audioRoute', id, {'route': 'other'});
+    expect(controller.speakerActive, isFalse);
+    expect(lastPresentation()['speaker'], isTrue);
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    expect(lastPresentation()['speaker'], isTrue);
+    expect(controller.speakerActive, isTrue);
+  });
+
+  test('a late command completion cannot change the next call', () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    final command = Completer<void>();
+    transport.handler = (method, _) async {
+      if (method == 'setSpeaker') await command.future;
+      return null;
+    };
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    final pending = controller.toggleSpeaker();
+    expect(lastPresentation()['speaker'], isFalse);
+    await controller.hangup();
+    final next = (await controller.startCall()).sessionId;
+    command.complete();
+    await pending;
+    expect(lastPresentation()['sessionId'], next);
+    expect(lastPresentation()['speaker'], isTrue);
+    expect(controller.speakerActive, isTrue);
+  });
+
+  test('speaker failure and external takeover restore actual route', () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    Map<String, Object?> view() =>
+        transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    transport.handler = (method, _) async {
+      if (method == 'setSpeaker') throw PlatformException(code: 'sdk_-7');
+      return null;
+    };
+    await expectLater(
+        controller.toggleSpeaker(), throwsA(isA<CallException>()));
+    expect(view()['speaker'], false);
+    transport.handler = null;
+    await controller.toggleSpeaker();
+    expect(view()['speaker'], true);
+    transport.emit('audioRoute', id, {'route': 'bluetooth'});
+    expect(view()['speaker'], false);
+    expect(view()['audioRoute'], 'bluetooth');
+  });
+
+  testWidgets('late route never locks the speaker or affects the next session',
+      (tester) async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    await controller.toggleSpeaker();
+    Map<String, Object?> view() =>
+        transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
+    expect(view()['speaker'], true);
+    await tester.pump(const Duration(seconds: 3));
+    expect(view()['speaker'], false);
+    expect(controller.speakerActive, false);
+    await controller.toggleSpeaker();
+    await controller.hangup();
+    final next = (await controller.startCall()).sessionId;
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    expect(view()['sessionId'], next);
+    expect(view()['speaker'], true);
+    await controller.hangup();
+  });
+
   test('native and Flutter speaker toggles follow the observed output',
       () async {
     controller = VideoServiceController(

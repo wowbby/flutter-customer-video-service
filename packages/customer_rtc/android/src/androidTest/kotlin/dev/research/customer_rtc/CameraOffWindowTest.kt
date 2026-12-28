@@ -1,21 +1,64 @@
 package dev.research.customer_rtc
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
 import org.junit.Test
 
 class CameraOffWindowTest {
+    @Test fun fullWaitingTextUses15SpAndFitsTheQueueAtLargerFontScales() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        var result: Result<Unit> = Result.success(Unit)
+        instrumentation.runOnMainSync {
+            result = runCatching {
+                for (scale in listOf(1f, 1.3f)) {
+                    val context = instrumentation.targetContext.createConfigurationContext(
+                        Configuration().apply { fontScale = scale })
+                    val root = FrameLayout(context)
+                    val presenter = NativeCallWindow(root) { _, _ -> }
+                    try {
+                        root.layout(0, 0, context.pixels(320), context.pixels(568))
+                        val normal = "排队中，前面还有1人，预计等待约5分钟，请耐心等待…"
+                        for (queue in listOf(null, normal, "排队中，前面还有123人，预计等待约615分钟，请耐心等待…")) {
+                            presenter.update(mapOf("sessionId" to "wait", "mode" to "full",
+                                "awaitingAnswer" to true, "queueLabel" to queue), SystemClock.elapsedRealtime())
+                            root.measure(View.MeasureSpec.makeMeasureSpec(root.width, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(root.height, View.MeasureSpec.EXACTLY))
+                            root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+                            val views = visibleTree(root)
+                            val label = views.filterIsInstance<TextView>().single {
+                                it.text == (queue ?: "等待坐席接听，请稍等…")
+                            }
+                            val px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 15f, context.resources.displayMetrics)
+                            assertEquals(px, label.textSize, .01f)
+                            assertEquals(context.pixels(216), label.width)
+                            if (scale == 1f && queue == normal) assertEquals(2, label.lineCount)
+                            assertTrue(label.height >= label.layout.height + label.paddingTop + label.paddingBottom)
+                            val cancel = views.single { it.contentDescription == "取消" }
+                            assertTrue((label.parent as View).top + label.bottom <= cancel.top)
+                        }
+                    } finally {
+                        presenter.close()
+                    }
+                }
+            }
+        }
+        result.getOrThrow()
+    }
+
     @Test fun cancelledMiniDragDocksWithoutRestoring() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         var result: Result<Unit> = Result.success(Unit)
@@ -73,7 +116,8 @@ class CameraOffWindowTest {
 
     internal fun verifyFallbacks(context: Context) {
         val root = FrameLayout(context)
-        val presenter = NativeCallWindow(root) { _, _ -> }
+        val actions = mutableListOf<String>()
+        val presenter = NativeCallWindow(root) { _, action -> actions.add(action) }
         val width = 900
         val height = 1600
         val asset = (context.getDrawable(R.drawable.call_camera_off_background) as BitmapDrawable).bitmap
@@ -106,7 +150,12 @@ class CameraOffWindowTest {
 
             val localOff = show("remote", local = false, remote = true)
             assertTrue(backgrounds(localOff).isEmpty())
-            assertFalse(localOff.single { it.contentDescription == "翻转摄像头" }.isEnabled)
+            val flip = localOff.single { it.contentDescription == "翻转摄像头" }
+            assertTrue(flip.isEnabled)
+            assertTrue(flip.alpha < 1f)
+            repeat(2) { flip.performClick() }
+            assertTrue(actions.isEmpty())
+            assertEquals(1, visibleTree(root).filterIsInstance<TextView>().count { it.text == "摄像头已关闭，无法翻转" })
             val inset = userCard(localOff)
             assertTrue(inset.width < width && inset.height < height)
             val colors = Bitmap.createBitmap(inset.width, inset.height, Bitmap.Config.ARGB_8888)
@@ -114,13 +163,16 @@ class CameraOffWindowTest {
             inset.background.draw(Canvas(colors))
             val top = colors.getPixel(inset.width / 2, 1)
             val bottom = colors.getPixel(inset.width / 2, inset.height - 2)
-            assertTrue("Inset keeps the teal gradient above the timer", Color.green(top) > Color.green(bottom) &&
+            assertTrue("Inset keeps the teal gradient", Color.green(top) > Color.green(bottom) &&
                 Color.green(bottom) > Color.red(bottom))
-            assertTrue(visibleTree(inset).filterIsInstance<ImageView>().any { it.drawable != null })
+            val insetImage = visibleTree(inset).filterIsInstance<ImageView>().single { it.drawable != null }
+            assertEquals(inset.height / 2f, insetImage.y + insetImage.height / 2f, 1f)
 
             val remoteOff = show("remote", local = true, remote = false)
             checkPrimaryBlur(remoteOff)
-            assertTrue(remoteOff.single { it.contentDescription == "翻转摄像头" }.isEnabled)
+            assertTrue(remoteOff.filterIsInstance<TextView>().none { it.text == "摄像头已关闭，无法翻转" })
+            remoteOff.single { it.contentDescription == "翻转摄像头" }.performClick()
+            assertEquals(listOf("switchCamera"), actions)
             assertTrue(remoteOff.none { it.contentDescription == "本机摄像头已关闭" })
             checkPrimaryBlur(show("remote", local = false, remote = false))
             val swapped = show("local", local = false, remote = false)

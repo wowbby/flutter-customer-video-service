@@ -15,6 +15,37 @@ export function formatCallDuration(ms: number): string {
   return minutes < 60 ? clock : Math.floor(minutes / 60).toString().padStart(2, '0') + ':' + clock;
 }
 
+// Sensor axes use the device's natural orientation. Hold the last direction
+// near the diagonal and when the phone is lying flat.
+export function remoteViewingAngle(x: number, y: number, previous: number): number {
+  if (Math.abs(x) >= 6 && Math.abs(x) > Math.abs(y) * 1.3) { return x > 0 ? 90 : -90; }
+  if (Math.abs(y) >= 6 && Math.abs(y) > Math.abs(x) * 1.3) { return y > 0 ? 0 : 180; }
+  return previous;
+}
+
+// Keep the SDK surface in source proportions. Only the crop window and a
+// uniform scale change when the same stream moves between the two slots.
+export class VideoPlacement {
+  width: number;
+  height: number;
+  angle: number;
+  scale: number;
+
+  constructor(aspect: number, canvasWidth: number, canvasHeight: number, slotWidth: number, slotHeight: number,
+    angle: number) {
+    const w = Math.max(1, canvasWidth);
+    const h = Math.max(1, canvasHeight);
+    const swapAxes = angle % 180 !== 0;
+    const ratio = aspect > 0 ? aspect : (swapAxes ? h / w : w / h);
+    const edge = Math.max(w, h);
+    this.width = Math.max(1, edge * Math.min(1, ratio));
+    this.height = Math.max(1, edge / Math.max(1, ratio));
+    this.angle = angle;
+    this.scale = Math.max(slotWidth / (swapAxes ? this.height : this.width),
+      slotHeight / (swapAxes ? this.width : this.height));
+  }
+}
+
 export class HostSnapshot {
   sessionId: string = '';
   mode: string = 'mini';
@@ -50,6 +81,8 @@ export class HostSnapshot {
   previewMiniCard: boolean = false;
   showsCallSurface: boolean = false;
   rotated: boolean = false;
+  // Undefined until the user picks a direction. The window controls the default.
+  requestedLandscape?: boolean;
   canToggleOrientation: boolean = false;
   queueLabel: string = '';
   remoteVideo: boolean = false;
@@ -175,6 +208,8 @@ export class CustomerRtcHost {
   private localId: string = '';
   private remoteId: string = '';
   private appBackground: boolean = false;
+  private lastFullRotation: boolean = false;
+  private pendingLandscape?: boolean;
   private backgroundTransitions: number = 0;
   private phoneBackgroundId: string = '';
   private audioBackgroundId: string = '';
@@ -196,6 +231,27 @@ export class CustomerRtcHost {
     this.fullObservers.forEach((observer) => observer(full, this.presenter));
   }
   snapshot: HostSnapshot = new HostSnapshot();
+  // Native frame metadata outlives individual Flutter presentation updates,
+  // but never crosses sessions. A frame callback must not rebind the canvas.
+  localAspect: number = 0;
+  remoteAspect: number = 0;
+
+  setVideoSize(id: string, local: boolean, width: number, height: number, rotation: number, first: boolean = false): void {
+    if (!id || this.snapshot.sessionId !== id || !(width > 0 && height > 0) ||
+        !Number.isFinite(width) || !Number.isFinite(height) || rotation % 90 !== 0) { return; }
+    const before = local ? this.localAspect : this.remoteAspect;
+    const ratio = rotation % 180 === 0 ? width / height : height / width;
+    if (before === ratio || (first && before > 0)) { return; }
+    if (local) { this.localAspect = ratio; } else { this.remoteAspect = ratio; }
+    this.observer?.(this.snapshot);
+  }
+
+  clearRemoteSize(id: string): void {
+    if (!id || this.snapshot.sessionId !== id || !this.remoteAspect) { return; }
+    this.remoteAspect = 0;
+    this.observer?.(this.snapshot);
+  }
+
   private weakNoticeUntil: number = 0;
   get weakNoticeRemainingMs(): number { return Math.max(0, this.weakNoticeUntil - monotonicMs()); }
 
@@ -211,7 +267,21 @@ export class CustomerRtcHost {
   }
   update(snapshot: HostSnapshot): void {
     const newSession = snapshot.sessionId !== this.snapshot.sessionId;
-    if (newSession) { this.clearSurfaces(); }
+    // The Dart flag flips per tap and is forced off in mini mode. A fold can
+    // change the window shape between that tap and the presentation update.
+    if (newSession) {
+      this.lastFullRotation = false;
+      this.pendingLandscape = undefined;
+      this.localAspect = 0;
+      this.remoteAspect = 0;
+      this.clearSurfaces();
+    }
+    snapshot.requestedLandscape = newSession ? undefined : this.snapshot.requestedLandscape;
+    if (snapshot.mode === 'full' && snapshot.rotated !== this.lastFullRotation) {
+      snapshot.requestedLandscape = this.pendingLandscape ?? snapshot.rotated;
+      this.lastFullRotation = snapshot.rotated;
+      this.pendingLandscape = undefined;
+    }
     if (newSession || snapshot.weakNotice !== this.snapshot.weakNotice) {
       const newWeakSide = newSession || (snapshot.localWeak && !this.snapshot.localWeak) ||
         (snapshot.remoteWeak && !this.snapshot.remoteWeak);
@@ -263,8 +333,9 @@ export class CustomerRtcHost {
     if (this.snapshot.sessionId !== session) { return ''; }
     return role === 'local' ? this.localId : this.remoteId;
   }
-  action(ticket: number, session: string, action: string): void {
+  action(ticket: number, session: string, action: string, targetLandscape?: boolean): void {
     if (ticket === this.sequence && this.observer && session && this.snapshot.sessionId === session) {
+      if (action === 'toggleOrientation') { this.pendingLandscape = targetLandscape; }
       this.delegate?.presentationAction(session, action);
     }
   }
@@ -371,6 +442,7 @@ export class CustomerRtcHost {
     this.clearBackgroundCheck();
     this.phoneBackgroundId = '';
     this.appBackground = true;
+    this.observer?.(this.snapshot);
     this.stopForBackground();
   }
   private stopForBackground(): void {

@@ -618,8 +618,9 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     host.action(ticket, 'live', action);
     assert.deepEqual(events.at(-1), {type: 'presentationAction', sessionId: 'live', action});
   }
-  for (const [audioRoute, speaker] of [['earpiece', false], ['speaker', true], ['wired', false],
-    ['bluetooth', false], ['other', true], ['other', false]]) {
+  // The requested output may already be visible before the OS reports its new route.
+  for (const [audioRoute, speaker] of [['earpiece', false], ['earpiece', true], ['speaker', true], ['speaker', false],
+    ['wired', false], ['bluetooth', false], ['other', true], ['other', false]]) {
     await invoke(mixed, 'updatePresentation', {sessionId: 'live', mode: 'full', audioRoute, speaker});
     assert.equal(rendered.speaker, speaker, 'keep the shared effective speaker selection');
     assert.equal(rendered.audioRoute, audioRoute, 'keep the observed route label');
@@ -677,6 +678,50 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   assert.equal(canvases.at(-1), 'native');
 
   host.surface(ticket, 'live', 'local', 'local-native', true);
+  const beforeResize = canvases.length;
+  handlers.onVideoSizeChanged(1, 0, 1280, 720, 0);
+  handlers.onVideoSizeChanged(0, 99, 1280, 720, 0);
+  assert.deepEqual([host.localAspect, host.remoteAspect], [0, 0], 'ignore non-primary and unselected cameras');
+  handlers.onFirstLocalVideoFrame(0, 1280, 720);
+  assert.equal(host.localAspect, 16/9);
+  handlers.onVideoSizeChanged(0, 0, 1280, 720, 270);
+  handlers.onVideoSizeChanged(0, 21, 640, 480, 0);
+  handlers.onFirstLocalVideoFrame(0, 1280, 720);
+  handlers.onVideoSizeChanged(0, 0, 0, 720, 90);
+  assert.deepEqual([host.localAspect, host.remoteAspect], [9/16, 4/3]);
+  const Layout = hostTypes.VideoPlacement;
+  const netPreviewTurn = () => 90 + new Layout(host.localAspect, 812, 375, 812, 375, -90).angle;
+  assert.equal(netPreviewTurn(), 0, 'cancel the panel rotation on rear preview');
+  const { remoteViewingAngle } = hostTypes;
+  for (const [x, y, expected] of [[0, 9.8, 0], [9.8, 0, 90], [0, -9.8, 180], [-9.8, 0, -90]]) {
+    const held = remoteViewingAngle(x, y, 0);
+    assert.equal(held, expected);
+    for (const [a, b] of [[0, 0], [3, -1], [6.9, 6.9], [-7.1, 6.7], [NaN, 8]]) {
+      assert.equal(remoteViewingAngle(a, b, held), held, 'flat or ambiguous motion keeps the previous direction');
+    }
+  }
+  for (const angle of [0, 90, -90, 180, -180]) {
+    for (const ratio of [0, 1, 9/16, 16/9]) {
+      const main = new Layout(ratio, 812, 375, 812, 375, angle);
+      const inset = new Layout(ratio, 812, 375, 84, 150, angle);
+      assert.deepEqual([main.angle, inset.angle], [angle, angle]);
+      assert.deepEqual([main.width, main.height], [inset.width, inset.height], 'swapping never resizes a live surface');
+      if (ratio) assert.ok(Math.abs(main.width / main.height - ratio) < 1e-6);
+      const quarterTurn = angle % 180 !== 0;
+      if (quarterTurn) {
+        const portrait = new Layout(ratio, 375, 812, 375, 812, 0);
+        assert.deepEqual([main.width, main.height, main.scale], [portrait.width, portrait.height, portrait.scale],
+          'the local preview keeps its dimensions and crop even before the first frame');
+      }
+      for (const [layout, w, h] of [[main,812,375], [inset,84,150]]) {
+        const x = layout.scale * (quarterTurn ? layout.height : layout.width);
+        const y = layout.scale * (quarterTurn ? layout.width : layout.height);
+        assert.ok(x >= w - 1e-6 && y >= h - 1e-6, 'uniformly cover the slot');
+        assert.ok(Math.abs(x-w) < 1e-6 || Math.abs(y-h) < 1e-6, 'only one axis may be cropped');
+      }
+    }
+  }
+  assert.equal(canvases.length, beforeResize, 'SDK size callbacks never rebind the video');
   for (const primaryVideo of ['local', 'remote', 'local']) {
     await invoke(mixed, 'updatePresentation', {sessionId: 'live', mode: 'full', primaryVideo, canSwapVideo: true});
     assert.equal(rendered.primaryVideo, primaryVideo);
@@ -774,6 +819,8 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   videoEngine.setupRemoteVideo = () => 0;
   await invoke(mixed, 'rebindVideo', {sessionId: 'live'});
   await invoke(mixed, 'switchCamera', {sessionId: 'live'});
+  handlers.onVideoSizeChanged(0, 0, 1280, 720, 90);
+  assert.equal(netPreviewTurn(), 0, 'front-camera mirroring does not change the panel rotation');
   await invoke(mixed, 'setVideoQuality', {sessionId: 'live', quality: 'hd'});
   assert.deepEqual([dimensions.width, dimensions.height, captures.length, direction], [1280, 720, 1, 1]);
   const setEncoder = videoEngine.setVideoEncoderConfiguration;
@@ -791,6 +838,9 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   handlers.onUserJoined(99);
   assert.equal(mixed.remoteUid, 0);
   mixed.onDetachedFromEngine({}); await new Promise(resolve => setTimeout(resolve, 1)); assert.equal(destroyed, 1);
+
+  handlers.onVideoSizeChanged(0, 0, 1280, 720, 90);
+  assert.deepEqual([host.localAspect, host.remoteAspect], [0, 0], 'discard stale frame geometry after teardown');
 
   let finishPermission, creates = 0;
   requestPermissions = () => new Promise(resolve => { finishPermission = resolve; });
@@ -1488,9 +1538,18 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     muteRemoteVideoStream: (uid, mute) => { peerOperations.push(['video', uid, mute]); return mute ? -3 : 0; }
   }));
   const peerEvents = peers.handlers('peers', peers.generation);
-  peerEvents.onUserJoined(10); peerEvents.onUserOffline(10);
+  await invoke(peers, 'updatePresentation', {sessionId:'peers', mode:'full'});
+  peerEvents.onUserJoined(10);
+  peerEvents.onVideoSizeChanged(0, 10, 640, 480, 0);
+  peerEvents.onUserOffline(99);
+  assert.equal(peers.host.remoteAspect, 4/3, 'ignore other departures');
+  peerEvents.onUserOffline(10);
+  assert.equal(peers.host.remoteAspect, 0, 'clear the outgoing peer geometry within the same session');
   peerEvents.onUserJoined(11); peerEvents.onUserJoined(10);
   assert.equal(peers.remoteUid, 11);
+  peerEvents.onFirstRemoteVideoFrame(10, 640, 480);
+  peerEvents.onFirstRemoteVideoFrame(11, 720, 1280);
+  assert.equal(peers.host.remoteAspect, 9/16, 'a new peer can report only a first frame');
   assert.deepEqual(peerOperations, [['audio',10,false],['video',10,false],['audio',10,true],['video',10,true],
     ['audio',11,false],['video',11,false]]);
   await invoke(peers, 'leave', {sessionId:'peers'});

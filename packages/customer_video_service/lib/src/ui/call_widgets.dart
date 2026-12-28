@@ -44,7 +44,10 @@ class _MiniCallCard extends StatelessWidget {
 /// The minimized call and the remote inset in the full call use the same artwork.
 class _PeerVideoCard extends StatelessWidget {
   const _PeerVideoCard(
-      {required this.controller, this.role = VideoRole.remote});
+      {required this.controller,
+      this.role = VideoRole.remote,
+      this.showFooter = true});
+  final bool showFooter;
   final VideoServiceController controller;
   final VideoRole role;
   @override
@@ -77,7 +80,9 @@ class _PeerVideoCard extends StatelessWidget {
             child: Stack(fit: StackFit.expand, children: [
               if (!showVideo)
                 FractionallySizedBox(
-                  alignment: const Alignment(0, -22 / 89),
+                  alignment: showFooter
+                      ? const Alignment(0, -22 / 89)
+                      : Alignment.center,
                   widthFactor: 58 / 81,
                   heightFactor: 58 / 147,
                   child: FittedBox(
@@ -85,34 +90,35 @@ class _PeerVideoCard extends StatelessWidget {
                           ? _LocalAvatar(path: controller.localAvatarPath)
                           : const _ServiceAvatar.mini()),
                 ),
-              Align(
-                alignment: Alignment.bottomCenter,
-                child: FractionallySizedBox(
-                  widthFactor: 1,
-                  heightFactor: 28 / 147,
-                  child: ColoredBox(
-                    color: waiting
-                        ? const Color(0x66455353)
-                        : const Color(0x6609403D),
-                    child: Center(
-                      child: timed
-                          ? _CallClock(
-                              controller: controller,
-                              color: Colors.white,
-                              onCard: true)
-                          : FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                  controller.state.probe ? '无媒体测试' : '等待接听',
-                                  maxLines: 1,
-                                  style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w500))),
+              if (showFooter)
+                Align(
+                  alignment: Alignment.bottomCenter,
+                  child: FractionallySizedBox(
+                    widthFactor: 1,
+                    heightFactor: 28 / 147,
+                    child: ColoredBox(
+                      color: waiting
+                          ? const Color(0x66455353)
+                          : const Color(0x6609403D),
+                      child: Center(
+                        child: timed
+                            ? _CallClock(
+                                controller: controller,
+                                color: Colors.white,
+                                onCard: true)
+                            : FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                    controller.state.probe ? '无媒体测试' : '等待接听',
+                                    maxLines: 1,
+                                    style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w500))),
+                      ),
                     ),
                   ),
                 ),
-              ),
             ]),
           ),
         ),
@@ -265,17 +271,19 @@ class _CallControl extends StatelessWidget {
       required this.icon,
       required this.onTap,
       required this.small,
+      this.dimmed = false,
       this.active = false,
       this.waitingCancel = false,
       this.gradient});
   final String label;
   final _CallGlyph icon;
   final VoidCallback? onTap;
-  final bool small, active, waitingCancel;
+  final bool small, active, waitingCancel, dimmed;
   final Gradient? gradient;
 
   @override
   Widget build(BuildContext context) {
+    final disabled = dimmed || onTap == null;
     final diameter = small
         ? 40.0
         : waitingCancel
@@ -299,8 +307,8 @@ class _CallControl extends StatelessWidget {
                           height: diameter,
                           decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              gradient: onTap == null ? null : gradient,
-                              color: onTap == null
+                              gradient: disabled ? null : gradient,
+                              color: disabled
                                   ? Colors.white24
                                   : gradient != null
                                       ? null
@@ -309,7 +317,7 @@ class _CallControl extends StatelessWidget {
                                           : const Color(0x4DFFFFFF)),
                           child: Center(
                               child: _CallIcon(icon,
-                                  color: onTap == null
+                                  color: disabled
                                       ? Colors.white60
                                       : active
                                           ? const Color(0xFF151B1B)
@@ -320,8 +328,7 @@ class _CallControl extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              color:
-                                  onTap == null ? Colors.white60 : Colors.white,
+                              color: disabled ? Colors.white60 : Colors.white,
                               fontSize: 13,
                               fontWeight: FontWeight.w400,
                               height: 18 / 13)),
@@ -465,35 +472,44 @@ class _CallClockState extends State<_CallClock> {
 
 class _QualityMenu extends StatelessWidget {
   const _QualityMenu({required this.selected, required this.onSelect});
+  static const height = 106.0;
   final VideoQuality? selected;
   final ValueChanged<VideoQuality> onSelect;
 
   @override
   Widget build(BuildContext context) => Material(
       elevation: 4,
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(20),
       color: Colors.white,
       surfaceTintColor: Colors.transparent,
       clipBehavior: Clip.antiAlias,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        for (final value in VideoQuality.values)
-          Semantics(
-              selected: value == selected,
-              button: true,
-              child: InkWell(
-                  onTap: () => onSelect(value),
-                  child: SizedBox(
-                      width: 120,
-                      height: 48,
-                      child: Center(
-                          child: Text(value == VideoQuality.hd ? '高清' : '标清',
-                              style: TextStyle(
-                                  fontSize: 14,
-                                  color: value == selected
-                                      ? const Color(0xFF008781)
-                                      : const Color(0xFF22292A),
-                                  fontWeight: value == selected
-                                      ? FontWeight.w600
-                                      : FontWeight.w400)))))),
+      child: Stack(alignment: Alignment.center, children: [
+        Column(mainAxisSize: MainAxisSize.min, children: [
+          for (final value in VideoQuality.values)
+            Semantics(
+                selected: value == selected,
+                button: true,
+                child: InkWell(
+                    onTap: () => onSelect(value),
+                    child: SizedBox(
+                        width: 120,
+                        height: height / 2,
+                        child: Center(
+                            child: Text(value == VideoQuality.hd ? '高清' : '标清',
+                                style: TextStyle(
+                                    fontSize: 15,
+                                    color: value == selected
+                                        ? const Color(0xFF008781)
+                                        : const Color(0xFF22292A),
+                                    fontWeight: value == selected
+                                        ? FontWeight.w600
+                                        : FontWeight.w400)))))),
+        ]),
+        const IgnorePointer(
+            child: SizedBox(
+                key: ValueKey('quality-divider'),
+                width: 80,
+                height: .5,
+                child: ColoredBox(color: Color(0x12000000))))
       ]));
 }

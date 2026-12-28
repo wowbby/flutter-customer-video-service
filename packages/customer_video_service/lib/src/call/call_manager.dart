@@ -105,6 +105,9 @@ class CallManager extends SessionNotifier {
   bool _muted = false;
   bool _cameraEnabled = true;
   bool _speaker = true;
+  bool? _speakerTarget;
+  int _speakerRequest = 0;
+  Timer? _routeDeadline;
   bool _needsToken = false;
   bool _tokenRefreshFailed = false;
   Future<void> Function()? onRefreshToken;
@@ -737,6 +740,7 @@ class CallManager extends SessionNotifier {
     }
     session.queue = null;
     _phase = CallPhase.ending;
+    _clearSpeakerRequest();
     businessState = CallBusinessState.ended;
     // Reserve the ending future before notifying reentrant host listeners.
     final completion = Completer<void>();
@@ -839,9 +843,73 @@ class CallManager extends SessionNotifier {
           false,
         _ => speaker,
       };
-  Future<void> toggleSpeaker() => setSpeaker(!speakerActive);
-  Future<void> setSpeaker(bool value) =>
-      _control('setSpeaker', {'enabled': value}, () => _speaker = value);
+  bool get _externalOutput =>
+      audioRoute == AudioRoute.wired || audioRoute == AudioRoute.bluetooth;
+
+  // Keep the button responsive without changing the observed OS route.
+  bool get speakerDisplayActive =>
+      !_externalOutput && (_speakerTarget ?? speakerActive);
+  Future<void> toggleSpeaker() => setSpeaker(!speakerDisplayActive);
+
+  void _clearSpeakerRequest() {
+    _speakerRequest++;
+    _routeDeadline?.cancel();
+    _routeDeadline = null;
+    _speakerTarget = null;
+  }
+
+  Future<void> setSpeaker(bool value) async {
+    final id = _sessionId;
+    if (!controlsReady || id == null) {
+      throw const CallException(CallErrorCode.notInitialized,
+          operation: CallOperation.setSpeaker,
+          recovery: CallRecovery.retryOperation);
+    }
+
+    // A second tap reverses the displayed choice immediately. Android may
+    // complete the superseded request with an error while applying this one.
+    final replacing = _speakerTarget != null;
+    _clearSpeakerRequest();
+    final request = _speakerRequest;
+    _speakerTarget = value;
+    if (_failure?.operation == CallOperation.setSpeaker) _failure = null;
+    _notify();
+    if (request != _speakerRequest) return;
+    try {
+      await transport.invoke('setSpeaker', {
+        'sessionId': id,
+        'enabled': value,
+      }).timeout(const Duration(seconds: 2));
+      if (request != _speakerRequest) return;
+      _speaker = value;
+
+      // On a quick reversal the observed port may still match the new
+      // choice, but the first change can arrive late. Never block another
+      // tap while awaiting confirmation. On timeout show the observed route.
+      if (!_externalOutput &&
+          !systemCallRinging &&
+          (replacing ||
+              audioRoute == null ||
+              audioRoute == AudioRoute.other ||
+              speakerActive != value)) {
+        _routeDeadline = Timer(const Duration(milliseconds: 1500), () {
+          _clearSpeakerRequest();
+          _notify();
+        });
+      }
+    } catch (error) {
+      if (request != _speakerRequest) return;
+      final failure = callFailure(error, operation: CallOperation.setSpeaker);
+      _failure = failure;
+      throw failure;
+    } finally {
+      if (request == _speakerRequest) {
+        if (_routeDeadline == null) _clearSpeakerRequest();
+        _notify();
+      }
+    }
+  }
+
   Future<void> setVideoQuality(VideoQuality value) => _control(
       'setVideoQuality', {'quality': value.name}, () => quality = value);
   Future<void> rebindVideo() => _control('rebindVideo', {}, () {});
@@ -1065,7 +1133,23 @@ class CallManager extends SessionNotifier {
       final route =
           AudioRoute.values.where((r) => r.name == event['route']).firstOrNull;
       if (route == null || route == audioRoute) return;
+      // A device can briefly report an unknown output between built-in routes.
+      // Keep the last confirmed state instead of falling back to the request.
+      if (_speakerTarget != null &&
+          route == AudioRoute.other &&
+          (audioRoute == AudioRoute.earpiece ||
+              audioRoute == AudioRoute.speaker)) {
+        return;
+      }
       audioRoute = route;
+      if (_speakerTarget != null &&
+          (_externalOutput ||
+              (_routeDeadline != null &&
+                  (route == AudioRoute.earpiece ||
+                      route == AudioRoute.speaker) &&
+                  speakerActive == _speakerTarget))) {
+        _clearSpeakerRequest();
+      }
       _notify();
       return;
     }
@@ -1245,7 +1329,7 @@ class CallManager extends SessionNotifier {
       'cameraEnabled': cameraEnabled,
       'microphoneCaptureFailed': microphoneCaptureFailed,
       'cameraCaptureFailed': cameraCaptureFailed,
-      'speaker': speakerActive,
+      'speaker': speakerDisplayActive,
       'needsToken': needsToken,
       'canRefreshToken': canRefreshToken,
       'quality': quality?.name,
