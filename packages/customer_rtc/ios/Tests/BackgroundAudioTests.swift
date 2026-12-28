@@ -97,7 +97,47 @@ import Foundation
     print("WaitingAudio: admission, cleanup, late buffers, mute, calls and ticket isolation passed")
   }
 
+  static func ringbackInput() {
+    enum Failure: Error { case processing, capture }
+    for track in [nil, 0, 9] as [Int?] {
+      for speaker in [true, false] {
+        for supported in [true, false] {
+          var attempts = [Bool]()
+          WaitingAudio.startInput(track: track, speaker: speaker, supportsDucking: supported) {
+            attempts.append($0)
+          }
+          precondition(attempts == [track == nil && speaker && supported],
+            "only speaker ringback may opt in, never restart voice processing for a retained track")
+        }
+      }
+    }
+
+    var attempts = [Bool]()
+    do {
+      try WaitingAudio.startInput(track: nil, speaker: true, supportsDucking: true) { processed in
+        attempts.append(processed)
+        if processed { throw Failure.processing }
+      }
+      precondition(attempts == [true, false], "fall back to ordinary capture exactly once")
+    } catch { preconditionFailure("plain capture was available") }
+
+    for track in [nil, 0] as [Int?] {
+      attempts.removeAll()
+      do {
+        try WaitingAudio.startInput(track: track, speaker: true, supportsDucking: true) { processed in
+          attempts.append(processed)
+          throw processed ? Failure.processing : Failure.capture
+        }
+        preconditionFailure("a real input failure must reach existing recovery")
+      } catch Failure.capture {
+        precondition(attempts == (track == nil ? [true, false] : [false]))
+      } catch { preconditionFailure("unexpected error") }
+    }
+    print("Ringback: speaker, compatibility, custom track recovery and fallback passed")
+  }
+
   static func main() {
+    ringbackInput()
     waitingAdmission()
     let gate = SessionGate()
     let ticket = gate.reserve("call")!

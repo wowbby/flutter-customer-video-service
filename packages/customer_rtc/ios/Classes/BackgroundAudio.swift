@@ -186,6 +186,21 @@ enum WaitingAudio {
       permitted(snapshot, id: id)
   }
 
+  // A retained custom track already uses Agora's audio processing, including
+  // when its input graph is rebuilt after an interruption.
+  static func startInput(track: Int?, speaker: Bool, supportsDucking: Bool,
+                         start: (_ voiceProcessing: Bool) throws -> Void) rethrows {
+    if track == nil && speaker && supportsDucking {
+      do {
+        try start(true)
+        return
+      } catch {
+        NSLog("[CustomerRTC] waiting voice processing unavailable, retrying plain capture")
+      }
+    }
+    try start(false)
+  }
+
   // Foreground joins should retain the SDK's built-in audio processing.
   // An inactive app can already be on its way to the background.
   static func useNativeMic(active: Bool, hostBackground: Bool, retained: Bool,
@@ -243,6 +258,7 @@ import Accelerate
 final class WaitingMicrophone {
   let ticket: SessionGate.Ticket
   private var input: AVAudioEngine?
+  private var pausedFormat: AVAudioFormat?
   private let session = AVAudioSession.sharedInstance()
   private var original: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
   private let mutex = NSLock()
@@ -272,9 +288,39 @@ final class WaitingMicrophone {
     try configureRoute(speaker)
     try session.setActive(true)
     if running { return }
+    let output = session.currentRoute.outputs.first?.portType
+    let builtInSpeaker = speaker && (output == .builtInSpeaker || output == .builtInReceiver)
+    // Replacing live voice I/O can briefly disrupt the host's playing tone.
+    // Only reuse a deliberately paused, healthy waiting input on the same format.
+    if let format = pausedFormat, let graph = input, track == nil, builtInSpeaker,
+       graph.inputNode.outputFormat(forBus: 0) == format {
+      pausedFormat = nil
+      do {
+        try graph.start()
+        if graph.isRunning { return }
+      } catch {
+        NSLog("[CustomerRTC] waiting microphone resume failed, rebuilding input")
+      }
+    }
     removeInput()
+    let supportsDucking: Bool
+    if #available(iOS 17.0, *) { supportsDucking = true } else { supportsDucking = false }
+    try WaitingAudio.startInput(track: track, speaker: builtInSpeaker,
+                                supportsDucking: supportsDucking) { processed in
+      try startGraph(voiceProcessing: processed)
+    }
+  }
+
+  private func startGraph(voiceProcessing: Bool) throws {
     let graph = AVAudioEngine()
     let node = graph.inputNode
+    // The host plays ringback through AVAudioPlayer. Voice chat without
+    // processing lowers its level. Enabling processing can change the format.
+    if #available(iOS 17.0, *), voiceProcessing {
+      try node.setVoiceProcessingEnabled(true)
+      node.voiceProcessingOtherAudioDuckingConfiguration =
+        .init(enableAdvancedDucking: false, duckingLevel: .min)
+    }
     let format = node.outputFormat(forBus: 0)
     let frequency = Int(format.sampleRate)
     guard [8000, 16000, 32000, 44100, 48000].contains(frequency),
@@ -287,7 +333,13 @@ final class WaitingMicrophone {
     }
     input = graph
     graph.prepare()
-    try graph.start()
+    do {
+      try graph.start()
+    } catch {
+      // Invalidate pending buffers and discard the failed tap before retrying.
+      removeInput()
+      throw error
+    }
   }
 
   func configureRoute(_ speaker: Bool) throws {
@@ -304,7 +356,15 @@ final class WaitingMicrophone {
     }
   }
 
+  // Turning off the voice I/O unit requires a stopped engine. Keep the live
+  // background tap and bypass its uplink processing before Agora takes over.
+  func handoffToCustomTrack() {
+    guard let node = input?.inputNode, node.isVoiceProcessingEnabled else { return }
+    node.isVoiceProcessingBypassed = true
+  }
+
   func prepareTrack(on engine: AgoraRtcEngineKit) -> Int32 {
+    handoffToCustomTrack()
     engine.setAudioSessionOperationRestriction(.all)
     let audio = engine.enableAudio()
     guard audio == 0 else { return audio }
@@ -340,7 +400,14 @@ final class WaitingMicrophone {
 
   func pause() {
     block(true)
-    input?.pause()
+    guard let graph = input, graph.isRunning else { return }
+    if track == nil && healthy && graph.inputNode.isVoiceProcessingEnabled {
+      pausedFormat = graph.inputNode.outputFormat(forBus: 0)
+    }
+    graph.pause()
+    mutex.lock()
+    lastInput = nil
+    mutex.unlock()
   }
 
   func resetInput() {
@@ -358,6 +425,7 @@ final class WaitingMicrophone {
   }
 
   private func removeInput() {
+    pausedFormat = nil
     mutex.lock()
     generation += 1
     lastInput = nil
