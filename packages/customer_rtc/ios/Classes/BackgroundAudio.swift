@@ -93,6 +93,30 @@ final class BackgroundAudio {
   }
 }
 
+/// On a recorded redial the previous call's default-to-speaker bit can survive
+/// while the actual output has reverted to the receiver. Reapply the preference
+/// through a real category transition, without restarting the audio engine.
+enum RecordingSpeaker {
+  static func refresh(captured: Bool, wantsSpeaker: Bool, defaultSpeaker: Bool,
+                      receiverOnly: Bool, setDefault: (Bool) throws -> Void) {
+    guard captured, wantsSpeaker, defaultSpeaker, receiverOnly else { return }
+    do {
+      try setDefault(false)
+    } catch {
+      NSLog("[CustomerRTC] recording speaker reset unavailable")
+      return
+    }
+    do {
+      try setDefault(true)
+    } catch {
+      // The reset succeeded. Try once to restore the original options without
+      // failing admission or looping on an unavailable session.
+      NSLog("[CustomerRTC] retrying original speaker options")
+      try? setDefault(true)
+    }
+  }
+}
+
 /// Restoring the session/playout and confirming the SDK's uplink are separate.
 /// A missing encoder callback must not lock the route or undo a user mute.
 struct AudioRecovery {
@@ -252,6 +276,23 @@ struct AudioPublication {
 import AVFoundation
 import AgoraRtcKit
 import Accelerate
+import UIKit
+
+extension RecordingSpeaker {
+  static func refreshIfNeeded(_ session: AVAudioSession, wantsSpeaker: Bool) {
+    guard UIApplication.shared.applicationState == .active,
+          session.category == .playAndRecord, session.mode == .voiceChat else { return }
+    let options = session.categoryOptions
+    let route = session.currentRoute
+    let receiverOnly = route.outputs.map(\.portType) == [.builtInReceiver] &&
+      route.inputs.map(\.portType) == [.builtInMic]
+    refresh(captured: UIScreen.main.isCaptured, wantsSpeaker: wantsSpeaker,
+            defaultSpeaker: options.contains(.defaultToSpeaker), receiverOnly: receiverOnly) { enabled in
+      try session.setCategory(.playAndRecord, mode: .voiceChat,
+                              options: enabled ? options : options.subtracting(.defaultToSpeaker))
+    }
+  }
+}
 
 /// A single input tap spans queue, admission and conversation. The SDK owns
 /// remote playout only. No input samples are read until channel admission.
@@ -348,6 +389,7 @@ final class WaitingMicrophone {
     #else
     let bluetooth: AVAudioSession.CategoryOptions = .allowBluetooth
     #endif
+    RecordingSpeaker.refreshIfNeeded(session, wantsSpeaker: speaker)
     var options: AVAudioSession.CategoryOptions = [bluetooth]
     if speaker { options.insert(.defaultToSpeaker) }
     if session.category != .playAndRecord || session.mode != .voiceChat ||

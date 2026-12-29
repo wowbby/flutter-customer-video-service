@@ -68,6 +68,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   private var restoreRetry: DispatchWorkItem?
   private var desiredMute = false
   private var desiredSpeaker = true
+  private var speakerCheck: DispatchWorkItem?
   private var observers = [NSObjectProtocol]()
   private var overlay: HostCallOverlay?
   private var videoGeometry = HostCallOverlay.VideoGeometry() {
@@ -115,6 +116,10 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         if let ticket = self.gate.ticket, self.waitingMic != nil || self.engine != nil {
           if began || ended || reset || screenChanged {
             NSLog("[CustomerRTC] audio event=%@ source=%@", name.rawValue, self.waitingMic == nil ? "rtc" : "custom")
+          }
+          let routeReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+          if began || reset || screenChanged || routeReason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue {
+            self.speakerCheck?.cancel()
           }
           if began {
             self.cancelAudioRetry()
@@ -188,6 +193,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     observingSession = nil
     phoneState = .idle
     ringingCalls.removeAll()
+    speakerCheck?.cancel()
     cancelAudioRetry()
     recovery = AudioRecovery()
     phoneBackgroundSession = nil
@@ -216,6 +222,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       }
     }
     if next != phoneState {
+      speakerCheck?.cancel()
       cancelAudioRetry()
       if next == .idle {
         recovery.interrupted = false
@@ -342,7 +349,26 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
             restored ? 1 : 0, recovery.capturePending ? 1 : 0)
     }
     reportAudioRoute(ticket)
+    if restored && desiredSpeaker && UIScreen.main.isCaptured { scheduleRouteCheck(ticket) }
     scheduleAudioRetry(ticket)
+  }
+
+  // Let Agora settle first. A new choice or interruption supersedes this check.
+  private func scheduleRouteCheck(_ ticket: SessionGate.Ticket, accepted: Bool = true) {
+    speakerCheck?.cancel()
+    let check = DispatchWorkItem { [weak self] in
+      guard let self, self.gate.isCurrent(ticket), self.engine != nil else { return }
+      self.speakerCheck = nil
+      if accepted, self.desiredSpeaker, self.waitingMic == nil, self.activeForeground,
+         self.phoneState == .idle, self.state(of: self.calls()) == .idle,
+         !self.recovery.interrupted, !self.recovery.activationFailed, !self.recovery.needsRestore,
+         self.presentation["phase"] as? String != "ending" {
+        RecordingSpeaker.refreshIfNeeded(.sharedInstance(), wantsSpeaker: self.desiredSpeaker)
+      }
+      self.reportAudioRoute(ticket)
+    }
+    speakerCheck = check
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: check)
   }
 
   // AVAudioSession is authoritative even when the SDK delays or omits its callback.
@@ -504,6 +530,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       interruptedSessionIds = interruptedSessionIds.filter {
         $0 == presentedId || $0 == gate.ticket?.sessionId || pendingBackgroundEvents.contains($0)
       }
+      speakerCheck?.cancel()
       hostInBackground = true
       cancelVideoRetry()
       // A late presentation must never start the microphone in the background.
@@ -791,6 +818,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         status = engine.switchCamera()
       case "setSpeaker":
         guard let enabled = args["enabled"] as? Bool else { result(error("invalid_arguments", "enabled required")); return }
+        speakerCheck?.cancel()
         if phoneState == .ringing {
           // A real incoming call holds audio. Apply this choice when it ends.
           desiredSpeaker = enabled
@@ -817,9 +845,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         if status == 0 { desiredSpeaker = enabled }
         NSLog("[CustomerRTC] speaker request=%d status=%d", enabled ? 1 : 0, status)
         reportAudioRoute(ticket)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-          self?.reportAudioRoute(ticket)
-        }
+        scheduleRouteCheck(ticket, accepted: status == 0)
       default:
         guard let token = args["token"] as? String, !token.isEmpty, token.utf8.count <= 8192 else { result(error("invalid_arguments", "token required")); return }
         status = engine.renewToken(token)
@@ -1056,6 +1082,8 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     backgroundAudio = BackgroundAudio()
     pendingAudioEvent = nil
     let cancelledJoin = pendingJoin; pendingJoin = nil
+    speakerCheck?.cancel()
+    speakerCheck = nil
     var policy = CleanupPolicy()
     inputCheck?.cancel()
     inputCheck = nil
@@ -1178,6 +1206,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       mic.joined(ticket, engine: engine, muted: desiredMute || recovery.interrupted || recovery.needsRestore || phoneState != .idle)
     }
     callback(ticket, type: "joined", values: ["uid": uid])
+    if desiredSpeaker && UIScreen.main.isCaptured { scheduleRouteCheck(ticket) }
     if deferredVideo != nil {
       deferredJoinConfirmed = true
       restoreVideoIfActive()
