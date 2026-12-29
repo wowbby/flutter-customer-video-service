@@ -233,7 +233,6 @@ enum _CallGlyph {
   end,
   flip,
   minimize,
-  minimizeWait,
   qualityArrow
 }
 
@@ -246,12 +245,11 @@ class _CallIcon extends StatelessWidget {
   Widget build(BuildContext context) {
     final name = switch (glyph) {
       _CallGlyph.qualityArrow => 'quality_arrow',
-      _CallGlyph.minimizeWait => 'minimize_wait',
       _ => glyph.name,
     };
     final size = switch (glyph) {
       _CallGlyph.qualityArrow => 9.0,
-      _CallGlyph.minimize || _CallGlyph.minimizeWait => 24.0,
+      _CallGlyph.minimize => 24.0,
       _ => 27.5,
     };
     return Image.asset('assets/call_icons/call_$name.png',

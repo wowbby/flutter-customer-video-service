@@ -833,7 +833,6 @@ internal class NativeCallWindow(
         val imageTop = waitTop - overflow
         // Leave room for wrapped queue text at the user's font scale.
         waiting.place((controlsW - groupWidth) / 2, imageTop, groupWidth, controlsH - imageTop)
-        mode.setImageResource(if (fullWait) R.drawable.call_minimize_wait else R.drawable.call_minimize)
         mode.show(!mini)
         mode.contentDescription = "缩小"
         // One center for icon, time digits and quality. The caption sits below that row.

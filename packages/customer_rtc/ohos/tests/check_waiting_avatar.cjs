@@ -296,7 +296,7 @@ test('speaker follows the latest selection and accepts repeat taps before the ro
   assert.deepEqual(commands, ['toggleSpeaker', 'toggleSpeaker', 'toggleSpeaker']);
 });
 
-test('waiting and connected views switch minimize icons at 24 vp', () => {
+test('waiting and connected views share the same 24 vp minimize icon', () => {
   const state = {mode: 'full', showsCallSurface: false};
   const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {
     state: {value: state}, qualityMenuOpen: {value: false}, cameraNotice: {value: false}
@@ -313,7 +313,7 @@ test('waiting and connected views switch minimize icons at 24 vp', () => {
     state.showsCallSurface = connected;
     icons.length = 0;
     view.fullChrome();
-    assert.deepEqual(icons[0], [connected ? 'app.media.call_minimize_connected' : 'app.media.call_minimize_wait', 24, 24]);
+    assert.deepEqual(icons[0], ['app.media.call_minimize_connected', 24, 24]);
   }
 });
 

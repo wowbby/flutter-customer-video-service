@@ -755,10 +755,7 @@ class _CallPanelState extends State<_CallPanel> {
                                   tooltip: '缩小窗口',
                                   onPressed: controller.minimize,
                                   color: options.foregroundColor,
-                                  icon: _CallIcon(
-                                      waiting
-                                          ? _CallGlyph.minimizeWait
-                                          : _CallGlyph.minimize,
+                                  icon: _CallIcon(_CallGlyph.minimize,
                                       color: options.foregroundColor)))),
                       if (!waiting && !state.probe)
                         Align(

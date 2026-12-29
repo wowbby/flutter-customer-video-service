@@ -429,11 +429,10 @@ void main() {
       expect(avatar.center, const Offset(187.5, 300));
       expect(avatar.width, closeTo(129.5, .01));
       expect(find.text('取消'), findsOneWidget);
-      expect(
-          find.image(const AssetImage(
-              'assets/call_icons/call_minimize_wait.png',
-              package: 'customer_video_service')),
-          findsOneWidget);
+      Finder glyph(String name) =>
+          find.image(AssetImage('assets/call_icons/call_$name.png',
+              package: 'customer_video_service'));
+      expect(tester.getSize(glyph('minimize')), const Size.square(24));
       expect(find.text('通话时长'), findsNothing);
       manager.updateQueue(
           sessionId: session, peopleAhead: 0, agentAssigned: true);
@@ -515,6 +514,7 @@ void main() {
       await tester.tap(clock);
       await tester.pump();
       expect(find.text('通话时长'), findsOneWidget);
+      expect(tester.getSize(glyph('minimize')), const Size.square(24));
       expect(find.text('挂断'), findsOneWidget);
       expect(tester.getRect(secondary), const Rect.fromLTWH(275, 105, 84, 150));
       final callSize = tester.getSize(primary);
@@ -624,9 +624,6 @@ void main() {
       await tester.tap(activeCard);
       tester.view.physicalSize = const Size(375, 812);
       await tester.pump();
-      Finder glyph(String name) =>
-          find.image(AssetImage('assets/call_icons/call_$name.png',
-              package: 'customer_video_service'));
       for (final name in [
         'mic',
         'speaker',
@@ -638,7 +635,6 @@ void main() {
         expect(tester.getSize(glyph(name)), const Size.square(27.5),
             reason: name);
       }
-      expect(tester.getSize(glyph('minimize')), const Size.square(24));
       expect(tester.getSize(glyph('quality_arrow')), const Size.square(9));
       final micCircle = find
           .ancestor(of: glyph('mic'), matching: find.byType(Container))

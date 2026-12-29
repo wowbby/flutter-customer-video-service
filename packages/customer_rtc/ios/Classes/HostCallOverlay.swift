@@ -219,7 +219,6 @@ final class HostCallOverlay: UIView {
   private let camera = CallActionButton(icon: "camera"), orientation = CallActionButton(icon: "rotate")
   private let end = CallActionButton(icon: "end"), flip = CallActionButton(icon: "flip")
   private let minimizeIcon = callIcon("minimize", size: 24)
-  private let waitingMinimizeIcon = callIcon("minimize_wait", size: 24)
   private var mini = true, localPrimary = false, waiting = true, rotated = false
   private var motion: CMMotionManager?
   private var displayOrientation = CallDisplayOrientation()
@@ -589,7 +588,7 @@ final class HostCallOverlay: UIView {
     insetChrome.isAccessibilityElement = insetChrome.isEnabled
     insetChrome.accessibilityLabel = localPrimary ? "切换到对方主画面" : "切换到本机主画面"
     shade.isHidden = mini || waiting
-    modeButton.setImage(mini ? nil : (waiting ? waitingMinimizeIcon : minimizeIcon), for: .normal)
+    modeButton.setImage(mini ? nil : minimizeIcon, for: .normal)
     modeButton.isHidden = compactCard
     modeButton.setTitle(mini ? "全屏" : nil, for: .normal)
     modeButton.accessibilityLabel = mini ? "恢复全屏" : "缩小窗口"

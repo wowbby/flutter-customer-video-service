@@ -495,7 +495,7 @@ export struct CustomerRtcOverlay {
     }
     Row() {
       Button() {
-        Image(this.state.showsCallSurface ? $r('app.media.call_minimize_connected') : $r('app.media.call_minimize_wait'))
+        Image($r('app.media.call_minimize_connected'))
           .width(24).height(24).colorFilter(this.whiteIcon)
       }.type(ButtonType.Circle).backgroundColor(Color.Transparent).width(44).height(44).accessibilityText('缩小窗口').onClick(() => this.send('minimize'))
       Blank()
