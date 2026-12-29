@@ -408,7 +408,7 @@ void main() {
       final secondary = find.byKey(const ValueKey('remote-video'));
       final originallyMounted = tester.element(primary);
       final originalInset = tester.element(secondary);
-      final waitLabel = find.text('等待坐席接听，请稍等…');
+      final waitLabel = find.text('已成功进入视频客服，即将开始视频通话');
       expect(waitLabel, findsOneWidget);
       void checkWaitingText(Finder label) {
         final text = tester.widget<Text>(label);

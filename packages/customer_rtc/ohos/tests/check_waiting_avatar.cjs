@@ -422,7 +422,7 @@ test('waiting audio never adds a second message to the queue or fallback label',
       state.accepted = accepted;
       labels.length = 0;
       view.waiting();
-      assert.deepEqual(labels, [[label || '等待坐席接听，请稍等…', 15, 21, 216]]);
+      assert.deepEqual(labels, [[label || '已成功进入视频客服，即将开始视频通话', 15, 21, 216]]);
     }
   }
 });

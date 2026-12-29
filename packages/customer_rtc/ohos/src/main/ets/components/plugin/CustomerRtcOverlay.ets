@@ -419,7 +419,7 @@ export struct CustomerRtcOverlay {
       // 200px box. Split the extra margin evenly to keep the queue label fixed.
       Column({ space: 20 - this.serviceAvatarDiameter() * 0.1475 }) {
         this.avatar()
-        Text(this.state.queueLabel || '等待坐席接听，请稍等…').fontSize(15).lineHeight(21).fontColor(Color.White)
+        Text(this.state.queueLabel || '已成功进入视频客服，即将开始视频通话').fontSize(15).lineHeight(21).fontColor(Color.White)
           .textAlign(TextAlign.Center).width(Math.min(216, this.panelWidth() * 0.86))
       }.position({ x: '50%', y: (this.panelHeight() < 360 ? 48 : Math.max(54, this.viewportHeight * 250 / 812 - this.insetY))
         - this.serviceAvatarDiameter() * 0.1475 })

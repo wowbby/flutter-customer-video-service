@@ -456,7 +456,7 @@ class _CallPanelState extends State<_CallPanel> {
             ? phase
             : controller.waitingLabel ??
                 options.phaseLabelBuilder?.call(state) ??
-                '等待坐席接听，请稍等…';
+                '已成功进入视频客服，即将开始视频通话';
     final quality = switch (state.media.quality) {
       VideoQuality.sd => '标清',
       VideoQuality.hd => '高清',

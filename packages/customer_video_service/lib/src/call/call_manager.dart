@@ -241,7 +241,7 @@ class CallManager extends SessionNotifier {
   String? get queueLabel => queue?.label;
   String? get waitingLabel =>
       queue?.status == CallQueueStatus.none && _session!.agentAssigned
-          ? '等待坐席接听，请稍等…'
+          ? '已成功进入视频客服，即将开始视频通话'
           : queueLabel;
 
   void toggleOrientation() {

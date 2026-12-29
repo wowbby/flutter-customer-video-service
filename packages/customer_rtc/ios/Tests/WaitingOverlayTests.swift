@@ -282,13 +282,13 @@ import UIKit
     var state: [String: Any] = [
       "sessionId": "waiting", "mode": "full", "phase": "waiting", "awaitingAnswer": true
     ]
-    for (label, lines) in [(nil, 1), ("排队中，前面还有1人，预计等待约5分钟，请耐心等待…", 2),
+    for (label, lines) in [(nil, 2), ("排队中，前面还有1人，预计等待约5分钟，请耐心等待…", 2),
                            ("排队中，前面还有 123 人，预计等待约 615 分钟，请耐心等待…", 3)] as [(String?, Int)] {
       state["queueLabel"] = label
       for active in [false, true, false] {
         state["waitingMicrophoneActive"] = active
         overlay.display(state)
-        let expected = label ?? "等待坐席接听，请稍等…"
+        let expected = label ?? "已成功进入视频客服，即将开始视频通话"
         for height in [844, 400] as [CGFloat] {
           overlay.frame.size.height = height
           overlay.layoutIfNeeded()
@@ -299,6 +299,7 @@ import UIKit
           precondition(paragraph?.minimumLineHeight == 21 && paragraph?.maximumLineHeight == 21)
           let required = message.sizeThatFits(CGSize(width: message.bounds.width, height: .greatestFiniteMagnitude))
           precondition(required.height <= 21 * CGFloat(lines) && required.height > 0)
+          if label == nil { precondition(required.height > 21) }
           precondition(message.bounds.height >= required.height)
           precondition(!labels.contains { $0.text?.contains("麦克风") == true })
         }

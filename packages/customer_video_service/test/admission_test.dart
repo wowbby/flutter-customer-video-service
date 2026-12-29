@@ -237,7 +237,7 @@ void main() {
       'an assigned agent reuses the standard wait message without changing queue data',
       () async {
     configure();
-    const assigned = '等待坐席接听，请稍等…';
+    const assigned = '已成功进入视频客服，即将开始视频通话';
     const queued = '排队中，前面还有1人，预计等待约5分钟，请耐心等待…';
     final id = await controller.beginWaiting();
     controller.updateQueue(sessionId: id, agentAssigned: true);

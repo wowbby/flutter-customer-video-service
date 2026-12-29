@@ -816,7 +816,7 @@ internal class NativeCallWindow(
         waitBackdrop.show(fullWait)
         waitBackdrop.place(0, 0, w, h)
         waiting.show(fullWait)
-        waitingText.text = state["queueLabel"] as? String ?: "等待坐席接听，请稍等…"
+        waitingText.text = state["queueLabel"] as? String ?: "已成功进入视频客服，即将开始视频通话"
         val groupWidth = min((controlsW - dp(24)).coerceAtLeast(0), dp(216))
         val waitTop = if (controlsH < dp(440)) dp(40) else ((h * 250f / 812) - safe.top).toInt().coerceAtLeast(dp(50))
         val avatarSide = min(dp(100), controlsH / 5)

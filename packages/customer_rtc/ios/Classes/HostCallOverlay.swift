@@ -569,7 +569,7 @@ final class HostCallOverlay: UIView {
     waitingBackground.isHidden = !waiting
     avatar.isHidden = !waiting
     waitingLabel.isHidden = !waiting
-    let waitText = snapshot["queueLabel"] as? String ?? "等待坐席接听，请稍等…"
+    let waitText = snapshot["queueLabel"] as? String ?? "已成功进入视频客服，即将开始视频通话"
     let paragraph = NSMutableParagraphStyle()
     paragraph.alignment = .center
     paragraph.minimumLineHeight = waitingLineHeight

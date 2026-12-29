@@ -40,7 +40,7 @@ class CameraOffWindowTest {
                             root.layout(0, 0, root.measuredWidth, root.measuredHeight)
                             val views = visibleTree(root)
                             val label = views.filterIsInstance<TextView>().single {
-                                it.text == (queue ?: "等待坐席接听，请稍等…")
+                                it.text == (queue ?: "已成功进入视频客服，即将开始视频通话")
                             }
                             val px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 15f, context.resources.displayMetrics)
                             assertEquals(px, label.textSize, .01f)
