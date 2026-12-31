@@ -362,7 +362,7 @@ internal class NativeCallWindow(
         background = rounded(0xCC3B5653.toInt(), dp(10).toFloat())
     }
     private fun button(icon: Int, command: String) = NativeCallButton(context, icon).apply {
-        setOnClickListener { emit(command) }
+        setOnClickListener { if (isEnabled) emit(command) }
     }
     private val mic = button(R.drawable.call_mic, "toggleMuted")
     private val speaker = button(R.drawable.call_speaker, "toggleSpeaker")
@@ -925,7 +925,8 @@ internal class NativeCallWindow(
         val activeCam = state["cameraEnabled"] != false
         val micFailed = state["microphoneCaptureFailed"] == true
         val cameraFailed = state["cameraCaptureFailed"] == true
-        val speakerActive = state["speaker"] == true
+        val headset = isHeadset(state["audioRoute"])
+        val speakerActive = !headset && state["speaker"] == true
         mic.bind(if (micFailed) "麦克风异常" else if (activeMic) "麦克风已开" else "麦克风已关",
             canControl, activeMic && !micFailed)
         camera.bind(if (cameraFailed) "摄像头异常" else if (activeCam) "摄像头已开" else "摄像头已关",
@@ -935,7 +936,7 @@ internal class NativeCallWindow(
             "wired" -> "有线耳机"
             else -> if (speakerActive) "扬声器已开" else "扬声器已关"
         }
-        speaker.bind(audioLabel, canControl, speakerActive)
+        speaker.bind(audioLabel, canControl && !headset, speakerActive)
         turn.bind(if (w > h) "切换竖屏" else "切换横屏", state["canToggleOrientation"] == true)
         flip.bind("翻转摄像头", canControl)
         if (!activeCam) flip.alpha = .48f

@@ -131,7 +131,15 @@ enum VideoQuality { sd, hd }
 
 enum VideoRole { local, remote }
 
-enum AudioRoute { speaker, earpiece, wired, bluetooth, other }
+enum AudioRoute {
+  speaker,
+  earpiece,
+  wired,
+  bluetooth,
+  other;
+
+  bool get isHeadset => this == wired || this == bluetooth;
+}
 
 @immutable
 class CallMediaOptions {

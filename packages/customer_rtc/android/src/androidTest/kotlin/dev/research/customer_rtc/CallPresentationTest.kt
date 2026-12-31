@@ -52,9 +52,16 @@ class CallPresentationTest {
                     assertEquals(List(4) { "toggleSpeaker" }, actions)
 
                     show(true, "bluetooth")
-                    checkButton("蓝牙设备")
+                    checkButton("蓝牙设备", enabled = false)
+                    speaker.performClick()
                     show(false, "wired")
-                    checkButton("有线耳机")
+                    checkButton("有线耳机", enabled = false)
+                    speaker.performClick()
+                    assertEquals(4, actions.size)
+                    show(true, "speaker")
+                    checkButton("扬声器已开")
+                    assertTrue(speaker.performClick())
+                    assertEquals(5, actions.size)
                     show(true, "speaker", canControl = false)
                     checkButton("扬声器已开", enabled = false)
                 } finally {

@@ -843,8 +843,7 @@ class CallManager extends SessionNotifier {
           false,
         _ => speaker,
       };
-  bool get _externalOutput =>
-      audioRoute == AudioRoute.wired || audioRoute == AudioRoute.bluetooth;
+  bool get _externalOutput => audioRoute?.isHeadset == true;
 
   // Keep the button responsive without changing the observed OS route.
   bool get speakerDisplayActive =>
@@ -865,6 +864,9 @@ class CallManager extends SessionNotifier {
           operation: CallOperation.setSpeaker,
           recovery: CallRecovery.retryOperation);
     }
+
+    // A queued native tap can arrive after a headset takes over.
+    if (_externalOutput) return;
 
     // A second tap reverses the displayed choice immediately. Android may
     // complete the superseded request with an error while applying this one.

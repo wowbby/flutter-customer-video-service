@@ -112,6 +112,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         val backgroundCall: BackgroundCall get() = audio.mode
         var captureRetry: Runnable? = null
         var speakerSwitch: SpeakerSwitch? = null
+        val headset = HeadsetHandoff()
         var audioRestoreDeferred = false
         var route: String? = null
         val remote: Int? get() = peer.selected
@@ -207,7 +208,11 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                     val rtc = checkNotNull(engine) { "RTC is not ready" }
                     if (call.method == "setSpeaker") {
                         val speaker = bool(call, "enabled")
-                        if (s.phoneState == PhoneCallState.RINGING || s.audioRestoreDeferred) {
+                        // A queued tap can reach us after the output changed.
+                        observeOutput(s)
+                        if (s.headset.route != null) {
+                            result.success(null)
+                        } else if (s.phoneState == PhoneCallState.RINGING || s.audioRestoreDeferred) {
                             s.phoneAudio.speaker = speaker
                             result.success(null)
                         } else switchSpeaker(s, rtc, speaker, result)
@@ -642,6 +647,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         }
         override fun onJoinChannelSuccess(channel: String?, uid: Int, elapsed: Int) = callback(s) {
             s.backgroundCall.joined = true
+            observeOutput(s)
             prepareCallAudio(s.audio)
             scheduleCaptureRecovery(s)
             if (!hostStopped && s.backgroundCall.videoDeferred) bindVideos(force = true)
@@ -709,9 +715,11 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
                 Constants.AUDIO_ROUTE_BLUETOOTH_DEVICE_HFP, Constants.AUDIO_ROUTE_BLUETOOTH_DEVICE_A2DP -> "bluetooth"
                 else -> "other"
             }
-            reportRoute(s, route)
-            s.speakerSwitch?.observed(route)
+            observeOutput(s, route)
         }
+        // Some devices publish the RTC callback before Android updates its output
+        // list. Reconcile it without installing another process-wide listener.
+        override fun onRtcStats(stats: RtcStats) = callback(s) { observeOutput(s) }
         override fun onTokenPrivilegeWillExpire(token: String?) = callback(s) { emit(s, "tokenRequired") }
         override fun onRequestToken() = callback(s) { emit(s, "tokenRequired") }
         override fun onError(err: Int) = callback(s) {
@@ -744,6 +752,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         cancelCaptureRetry(s)
         s.phoneAudio.stopRecovery()
         s.speakerSwitch?.cancel()
+        s.headset.pending?.let(main::removeCallbacks)
         s.audio.lease?.release()
         s.audio.lease = null
         finishPhoneWaiters(id)
@@ -909,6 +918,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
     private fun resumeDeferredPhoneAudio() {
         val s = session ?: return
         if (!mayResumeAudio(s)) return
+        observeOutput(s)
         if (!s.audioRestoreDeferred) {
             scheduleCaptureRecovery(s)
             return
@@ -1041,6 +1051,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         cancelCaptureRetry(s)
         recoverCapture(s)
         applyPhoneAudio(s, PhoneCallState.IDLE)
+        observeOutput(s)
     }
 
     private fun canRecoverAudio(s: Session): Boolean = gate.isCurrent(s.ticket) && s.backgroundCall.joined &&
@@ -1101,11 +1112,39 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         emit(s, "audioRoute", mapOf("route" to route))
     }
 
-    private fun switchSpeaker(s: Session, rtc: RtcEngine, speaker: Boolean, result: MethodChannel.Result?) {
+    private fun observeOutput(s: Session, sdkRoute: String? = null) {
+        val headset = sdkRoute?.takeIf(::isHeadset) ?: currentHeadset()
+        if (headset != null) {
+            s.headset.pending?.let(main::removeCallbacks)
+            s.headset.attach(headset)
+            reportRoute(s, headset)
+            s.speakerSwitch?.observed(headset)
+        } else if (s.headset.route != null) {
+            // Do not mistake an intermediate receiver or a missing route for unplug.
+            s.headset.verifyRemoval({
+                gate.isCurrent(s.ticket) && s.backgroundCall.joined && engine != null &&
+                    !hostStopped && !audioVisibility.stopped && !s.phoneState.busy &&
+                    !s.audioRestoreDeferred && !phone.read().busy && currentHeadset() == null &&
+                    !externalDevicePresent()
+            }) {
+                val rtc = engine ?: return@verifyRemoval
+                s.phoneAudio.speaker = true
+                reportRoute(s, "other")
+                switchSpeaker(s, rtc, true, null, unplugged = true)
+            }?.let { main.postDelayed(it, 250L) }
+        } else if (sdkRoute != null) {
+            reportRoute(s, sdkRoute)
+            s.speakerSwitch?.observed(sdkRoute)
+        }
+    }
+
+    private fun switchSpeaker(s: Session, rtc: RtcEngine, speaker: Boolean, result: MethodChannel.Result?,
+                              unplugged: Boolean = false) {
         s.speakerSwitch?.cancel()
         val request = SpeakerSwitch(speaker, {
             gate.isCurrent(s.ticket) && !s.phoneState.busy && !s.audioRestoreDeferred &&
-                mayResumeAudio(s) && !phone.read().busy
+                mayResumeAudio(s) && !phone.read().busy && s.headset.route == null && currentHeadset() == null &&
+                (!unplugged || (!hostStopped && !audioVisibility.stopped && !externalDevicePresent()))
         }, {
             if (hasExternalAudioOutput(s)) null else rtc.isSpeakerphoneEnabled.also {
                 reportRoute(s, if (it) "speaker" else "earpiece")
@@ -1122,9 +1161,7 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
             }
         }
         s.speakerSwitch = request
-        // Explicit taps may select speaker even with a headset attached. Automatic
-        // restoration always checks the actual route before changing anything.
-        if (result == null) request.run() else request.start()
+        if (result == null && !unplugged) request.run() else request.start()
     }
 
     private fun applyPhoneAudio(s: Session, state: PhoneCallState, retry: Boolean = true) {
@@ -1143,21 +1180,51 @@ class CustomerRtcPlugin() : FlutterPlugin, MethodChannel.MethodCallHandler, Acti
         }
     }
 
-    private fun hasExternalAudioOutput(s: Session): Boolean {
-        if (s.route == "wired" || s.route == "bluetooth") return true
+    private fun hasExternalAudioOutput(s: Session) =
+        s.headset.route != null || currentHeadset() != null || externalDevicePresent()
+
+    // A connected device alone does not identify the active communication route.
+    @Suppress("DEPRECATION")
+    private fun currentHeadset(): String? {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+        return try {
+            when {
+                Build.VERSION.SDK_INT >= 31 -> headsetRoute(audio.communicationDevice?.type)
+                audio.isBluetoothScoOn -> "bluetooth"
+                else -> null // Wired routing on older Android is reported by the RTC callback.
+            }
+        } catch (_: RuntimeException) { null }
+    }
+
+    private fun headsetRoute(type: Int?) = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER,
+        AudioDeviceInfo.TYPE_HEARING_AID -> "bluetooth"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
+        AudioDeviceInfo.TYPE_USB_ACCESSORY -> "wired"
+        else -> null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun externalDevicePresent(): Boolean {
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
-        if (Build.VERSION.SDK_INT < 23) {
-            @Suppress("DEPRECATION")
-            return audio.isBluetoothScoOn || audio.isWiredHeadsetOn || audio.isBluetoothA2dpOn
-        }
-        return audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-            it.type in setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_ACCESSORY,
-                AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC, AudioDeviceInfo.TYPE_HDMI_EARC,
-                AudioDeviceInfo.TYPE_HEARING_AID, AudioDeviceInfo.TYPE_BLE_HEADSET,
-                AudioDeviceInfo.TYPE_BLE_SPEAKER)
-        }
+        return try {
+            if (Build.VERSION.SDK_INT < 23) {
+                audio.isBluetoothScoOn || audio.isWiredHeadsetOn || audio.isBluetoothA2dpOn
+            } else {
+                val devices = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                // A telephony endpoint or a recording mix is not a playout accessory.
+                devices.none { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } || devices.any {
+                    when (it.type) {
+                        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
+                        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_TELEPHONY,
+                        AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> false
+                        else -> true
+                    }
+                }
+            }
+        } catch (_: RuntimeException) { true }
     }
 
     private fun bindVideos(force: Boolean = false): Exception? {

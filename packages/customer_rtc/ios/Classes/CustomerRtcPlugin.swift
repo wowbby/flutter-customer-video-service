@@ -69,6 +69,8 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
   private var desiredMute = false
   private var desiredSpeaker = true
   private var speakerCheck: DispatchWorkItem?
+  private var headset = HeadsetHandoff()
+  private var unplugCheck: DispatchWorkItem?
   private var observers = [NSObjectProtocol]()
   private var overlay: HostCallOverlay?
   private var videoGeometry = HostCallOverlay.VideoGeometry() {
@@ -147,7 +149,10 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
             }
           }
           if name == AVAudioSession.routeChangeNotification || screenChanged {
-            self.reportAudioRoute(ticket)
+            let previous = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+            let removed = routeReason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue &&
+              HeadsetHandoff.isHeadset(previous.flatMap(Self.output))
+            self.reportAudioRoute(ticket, removed: removed)
           }
         }
         self.refreshPhoneState()
@@ -261,6 +266,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     }
     if next == .idle {
       restoreAudioIfNeeded(id)
+      if let ticket = gate.ticket { restoreSpeakerAfterUnplug(ticket) }
       restoreVideoIfActive()
     }
   }
@@ -359,10 +365,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     let check = DispatchWorkItem { [weak self] in
       guard let self, self.gate.isCurrent(ticket), self.engine != nil else { return }
       self.speakerCheck = nil
-      if accepted, self.desiredSpeaker, self.waitingMic == nil, self.activeForeground,
-         self.phoneState == .idle, self.state(of: self.calls()) == .idle,
-         !self.recovery.interrupted, !self.recovery.activationFailed, !self.recovery.needsRestore,
-         self.presentation["phase"] as? String != "ending" {
+      if accepted, self.desiredSpeaker, self.waitingMic == nil, self.canRestoreSpeaker {
         RecordingSpeaker.refreshIfNeeded(.sharedInstance(), wantsSpeaker: self.desiredSpeaker)
       }
       self.reportAudioRoute(ticket)
@@ -371,20 +374,68 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: check)
   }
 
-  // AVAudioSession is authoritative even when the SDK delays or omits its callback.
-  fileprivate func reportAudioRoute(_ ticket: SessionGate.Ticket, fallback: String? = nil) {
-    guard gate.isCurrent(ticket), engine != nil else { return }
-    let route: String
-    switch AVAudioSession.sharedInstance().currentRoute.outputs.first?.portType {
-    case .builtInSpeaker: route = "speaker"
-    case .builtInReceiver: route = "earpiece"
-    case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE: route = "bluetooth"
-    case .headphones, .usbAudio, .lineOut: route = "wired"
-    case nil:
-      guard let fallback else { return }
-      route = fallback
-    default: route = "other"
+  private var canRestoreSpeaker: Bool {
+    activeForeground && phoneState == .idle && state(of: calls()) == .idle &&
+      !recovery.interrupted && !recovery.activationFailed && !recovery.needsRestore &&
+      presentation["phase"] as? String != "ending"
+  }
+
+  // Let a replacement accessory settle. A later explicit tap wins, and the
+  // current session, phone state and actual ports must still permit playback.
+  private func restoreSpeakerAfterUnplug(_ ticket: SessionGate.Ticket) {
+    guard headset.pending, unplugCheck == nil, gate.isCurrent(ticket), engine != nil, canRestoreSpeaker else { return }
+    let check = DispatchWorkItem { [weak self] in
+      guard let self, self.gate.isCurrent(ticket), let engine = self.engine else { return }
+      self.unplugCheck = nil
+      let route = AVAudioSession.sharedInstance().currentRoute
+      let builtIn = route.inputs.allSatisfy { $0.portType == .builtInMic }
+      guard self.headset.takeSpeaker(Self.output(route), allowed: builtIn && self.canRestoreSpeaker) else { return }
+      self.desiredSpeaker = true
+      let status = self.applySpeaker(true, engine: engine, ticket: ticket)
+      self.reportAudioRoute(ticket)
+      self.scheduleRouteCheck(ticket, accepted: status == 0)
     }
+    unplugCheck = check
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: check)
+  }
+
+  private func applySpeaker(_ enabled: Bool, engine: AgoraRtcEngineKit, ticket: SessionGate.Ticket) -> Int32 {
+    guard let mic = waitingMic else { return engine.setEnableSpeakerphone(enabled) }
+    do {
+      try mic.configureRoute(enabled)
+      // Reconfiguration can synchronously switch to a newly attached headset.
+      let session = AVAudioSession.sharedInstance()
+      let route = session.currentRoute
+      guard gate.isCurrent(ticket), canRestoreSpeaker, headset.canOverride(Self.output(route), speaker: enabled),
+            !enabled || route.inputs.allSatisfy({ $0.portType == .builtInMic }) else { return 0 }
+      try session.overrideOutputAudioPort(enabled ? .speaker : .none)
+      return 0
+    } catch { return -1 }
+  }
+
+  private static func output(_ route: AVAudioSessionRouteDescription) -> String? {
+    let ports = route.outputs.map(\.portType)
+    if ports.contains(where: { [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE].contains($0) }) { return "bluetooth" }
+    if ports.contains(where: { [.headphones, .usbAudio, .lineOut].contains($0) }) { return "wired" }
+    if ports == [.builtInSpeaker] { return "speaker" }
+    if ports == [.builtInReceiver] { return "earpiece" }
+    return ports.isEmpty ? nil : "other"
+  }
+
+  // AVAudioSession is authoritative even when the SDK delays or omits its callback.
+  fileprivate func reportAudioRoute(_ ticket: SessionGate.Ticket, fallback: String? = nil, removed: Bool = false) {
+    guard gate.isCurrent(ticket), engine != nil else { return }
+    let actual = Self.output(AVAudioSession.sharedInstance().currentRoute)
+    // A stale SDK speaker callback cannot prove the headset has disconnected.
+    let observed = actual ?? (HeadsetHandoff.isHeadset(fallback) ? fallback : nil)
+    headset.observe(observed, removed: removed)
+    if !headset.pending {
+      unplugCheck?.cancel()
+      unplugCheck = nil
+    } else {
+      restoreSpeakerAfterUnplug(ticket)
+    }
+    guard let route = observed ?? (headset.canSwitch(nil) ? fallback : nil) else { return }
     callback(ticket, type: "audioRoute", values: ["route": route])
   }
 
@@ -818,6 +869,16 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
         status = engine.switchCamera()
       case "setSpeaker":
         guard let enabled = args["enabled"] as? Bool else { result(error("invalid_arguments", "enabled required")); return }
+        // Check native output as well as the view. A tap can be in flight
+        // while the OS takes the speaker away from the call.
+        if !headset.canSwitch(Self.output(AVAudioSession.sharedInstance().currentRoute)) {
+          if let ticket = gate.ticket { reportAudioRoute(ticket) }
+          result(nil)
+          return
+        }
+        headset.cancel()
+        unplugCheck?.cancel()
+        unplugCheck = nil
         speakerCheck?.cancel()
         if phoneState == .ringing {
           // A real incoming call holds audio. Apply this choice when it ends.
@@ -833,15 +894,12 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
           result(sdkError(-1, operation: "setSpeaker", recovery: "retryOperation"))
           return
         }
-        if let mic = waitingMic {
-          do {
-            try mic.configureRoute(enabled)
-            try AVAudioSession.sharedInstance().overrideOutputAudioPort(enabled ? .speaker : .none)
-            status = 0
-          } catch { status = -1 }
-        } else {
-          status = engine.setEnableSpeakerphone(enabled)
+        guard headset.canSwitch(Self.output(AVAudioSession.sharedInstance().currentRoute)) else {
+          reportAudioRoute(ticket)
+          result(nil)
+          return
         }
+        status = applySpeaker(enabled, engine: engine, ticket: ticket)
         if status == 0 { desiredSpeaker = enabled }
         NSLog("[CustomerRTC] speaker request=%d status=%d", enabled ? 1 : 0, status)
         reportAudioRoute(ticket)
@@ -1084,6 +1142,9 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
     let cancelledJoin = pendingJoin; pendingJoin = nil
     speakerCheck?.cancel()
     speakerCheck = nil
+    unplugCheck?.cancel()
+    unplugCheck = nil
+    headset = HeadsetHandoff()
     var policy = CleanupPolicy()
     inputCheck?.cancel()
     inputCheck = nil
@@ -1206,6 +1267,7 @@ public final class CustomerRtcPlugin: NSObject, FlutterPlugin, FlutterStreamHand
       mic.joined(ticket, engine: engine, muted: desiredMute || recovery.interrupted || recovery.needsRestore || phoneState != .idle)
     }
     callback(ticket, type: "joined", values: ["uid": uid])
+    reportAudioRoute(ticket)
     if desiredSpeaker && UIScreen.main.isCaptured { scheduleRouteCheck(ticket) }
     if deferredVideo != nil {
       deferredJoinConfirmed = true

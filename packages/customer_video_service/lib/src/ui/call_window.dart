@@ -888,7 +888,9 @@ class _CallPanelState extends State<_CallPanel> {
           icon: _CallGlyph.speaker,
           active: controller.speakerDisplayActive,
           small: small,
-          onTap: canControl ? () => _run(controller.toggleSpeaker) : null),
+          onTap: canControl && media.audioRoute?.isHeadset != true
+              ? () => _run(controller.toggleSpeaker)
+              : null),
       _CallControl(
           label: controller.cameraCaptureFailed
               ? '摄像头异常'

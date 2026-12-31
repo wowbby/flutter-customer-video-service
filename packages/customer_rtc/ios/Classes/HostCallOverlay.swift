@@ -603,9 +603,9 @@ final class HostCallOverlay: UIView {
     }
 
     let route = snapshot["audioRoute"] as? String
-    let usingSpeaker = snapshot["speaker"] as? Bool == true
-    let speakerLabel = ["bluetooth": "蓝牙设备", "wired": "有线耳机"][route ?? ""] ??
-      (usingSpeaker ? "扬声器已开" : "扬声器已关")
+    let accessory = ["bluetooth": "蓝牙设备", "wired": "有线耳机"][route ?? ""]
+    let usingSpeaker = accessory == nil && snapshot["speaker"] as? Bool == true
+    let speakerLabel = accessory ?? (usingSpeaker ? "扬声器已开" : "扬声器已关")
     let micFailed = snapshot["microphoneCaptureFailed"] as? Bool == true
     let cameraFailed = snapshot["cameraCaptureFailed"] as? Bool == true
     mic.configure(micFailed ? "麦克风异常" : (muted ? "麦克风已关" : "麦克风已开"), active: !muted && !micFailed)
@@ -615,7 +615,7 @@ final class HostCallOverlay: UIView {
     flip.configure("翻转摄像头", active: false)
     for button in [mic, speaker, camera, flip] {
       button.isHidden = !regularControls
-      button.isEnabled = canControl
+      button.isEnabled = canControl && (button !== speaker || accessory == nil)
     }
     flip.alpha = canControl && cameraEnabled ? 1 : 0.55
     flip.accessibilityHint = cameraOff ? cameraToast.text : nil

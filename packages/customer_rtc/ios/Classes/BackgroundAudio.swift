@@ -93,6 +93,45 @@ final class BackgroundAudio {
   }
 }
 
+/// One restoration per headset removal. Transient empty routes do not unlock
+/// controls or establish a built-in output during a device handoff.
+struct HeadsetHandoff {
+  private var attached = false
+  private(set) var pending = false
+
+  static func isHeadset(_ route: String?) -> Bool { route == "bluetooth" || route == "wired" }
+  static func isBuiltIn(_ route: String?) -> Bool { route == "speaker" || route == "earpiece" }
+
+  mutating func observe(_ route: String?, removed: Bool = false) {
+    if removed { pending = true }
+    guard let route else { return }
+    if Self.isBuiltIn(route) {
+      if attached { pending = true }
+    } else {
+      pending = false
+    }
+    attached = Self.isHeadset(route)
+  }
+
+  func canSwitch(_ route: String?) -> Bool {
+    Self.isBuiltIn(route) || (route == nil && !attached && !pending)
+  }
+
+  // Releasing a manual speaker override is safe while the built-in ports
+  // settle. Forcing speaker requires positive evidence of a built-in output.
+  func canOverride(_ route: String?, speaker: Bool) -> Bool {
+    speaker ? Self.isBuiltIn(route) : canSwitch(route)
+  }
+
+  mutating func cancel() { self = HeadsetHandoff() }
+
+  mutating func takeSpeaker(_ route: String?, allowed: Bool) -> Bool {
+    guard pending, allowed, Self.isBuiltIn(route) else { return false }
+    cancel()
+    return true
+  }
+}
+
 /// On a recorded redial the previous call's default-to-speaker bit can survive
 /// while the actual output has reverted to the receiver. Reapply the preference
 /// through a real category transition, without restarting the audio engine.

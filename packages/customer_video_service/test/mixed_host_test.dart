@@ -443,7 +443,11 @@ void main() {
     transport.emit('audioRoute', id, {'route': 'bluetooth'});
     expect(controller.speakerActive, false);
     await controller.setSpeaker(true);
+    expect(controller.state.media.speaker, false,
+        reason: 'a blocked command cannot change the preferred output');
     transport.emit('audioRoute', id, {'route': 'other'});
+    expect(controller.speakerActive, false);
+    transport.emit('audioRoute', id, {'route': 'speaker'});
     expect(controller.speakerActive, true);
     final snapshot =
         transport.calls.lastWhere((c) => c.$1 == 'updatePresentation').$2;
@@ -451,6 +455,36 @@ void main() {
     await controller.toggleSpeaker();
     expect(transport.calls.lastWhere((c) => c.$1 == 'setSpeaker').$2['enabled'],
         false);
+  });
+
+  test('headset takeover blocks only speaker commands until unplug', () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    final commands = transport.calls.where((c) => c.$1 == 'setSpeaker');
+    for (final route in ['bluetooth', 'wired']) {
+      transport.emit('audioRoute', id, {'route': route});
+      transport.emit('presentationAction', id, {'action': 'toggleSpeaker'});
+      await controller.toggleSpeaker();
+      await controller.setSpeaker(false);
+      await controller.setSpeaker(true);
+      expect(commands, isEmpty);
+      expect(lastPresentation()['audioRoute'], route);
+      expect(lastPresentation()['speaker'], isFalse);
+      expect(lastPresentation()['canControl'], isTrue);
+      expect(lastPresentation()['errorCode'], isNull);
+    }
+    await controller.setMuted(true);
+    expect(controller.state.media.muted, isTrue);
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    expect(controller.speakerDisplayActive, isTrue);
+    await controller.toggleSpeaker();
+    expect(commands.single.$2['enabled'], isFalse);
+    transport.emit('audioRoute', id, {'route': 'earpiece'});
+    expect(controller.speakerDisplayActive, isFalse);
+    expect(controller.state.media.muted, isTrue);
   });
 
   test('native token retry handles stale taps, repeated taps and success',

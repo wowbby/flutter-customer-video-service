@@ -32,7 +32,11 @@ The host can create a waiting session before obtaining RTC credentials. No nativ
 ## Host policy
 Flutter owns CallManager and the full/mini window state. The host owns its WebView, JSBridge and business routing. A visible native container can take over presentation in mixed-host mode. The host supplies short-lived call credentials. Probe mode never claims real RTC connection. Backgrounding ends a session by default. A mixed host can enable `keepAudioInBackground` for connected calls and explicitly call `prepareWaitingAudio` for an authorized, visible waiting session after business confirmation. Windows remain inside the app. Inactive alone (permission popup) does not end the call.
 
-Communication profile, default speaker enabled, local camera enabled and microphone unmuted. Unconfirmed native cleanup keeps the call blocked; persistent SDK destruction failures require an app restart. Native snake_case errors are mapped to an allowlist of shared safe codes in Dart.
+Communication profile, default speaker enabled, local camera enabled and microphone unmuted.
+
+When a Bluetooth or wired headset owns call audio, show the device label and disable the speaker control. Ignore queued speaker commands during takeover. After the headset disconnects and only built-in outputs remain, default to speaker once. Respect subsequent manual selections and defer automatic changes while a system call owns audio.
+
+Unconfirmed native cleanup keeps the call blocked; persistent SDK destruction failures require an app restart. Native snake_case errors are mapped to an allowlist of shared safe codes in Dart.
 
 Debug snapshots optionally include `diagnostic`: only allowlisted event/state labels and numeric SDK codes. Never expose raw native messages, credentials or arbitrary error details. Release snapshots omit this field. Current native errors carry numeric sdkCode and safe operation/recovery fields; legacy initialization stage/exception-type fields remain allowlist-filtered when supplied by older adapters.
 

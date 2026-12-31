@@ -214,11 +214,11 @@ import UIKit
 
     // The displayed choice can change twice before the system reports a new route.
     let speaker = button("toggleSpeaker")
-    func checkSpeaker(_ route: String, _ enabled: Bool, _ label: String) {
+    func checkSpeaker(_ route: String, _ enabled: Bool, _ label: String, tappable: Bool = true) {
       state["audioRoute"] = route
       state["speaker"] = enabled
       show()
-      precondition(!speaker.isHidden && speaker.isEnabled && button("toggleMuted").isEnabled)
+      precondition(!speaker.isHidden && speaker.isEnabled == tappable && button("toggleMuted").isEnabled)
       precondition(speaker.accessibilityLabel == label && visibleLabels(speaker) == [label])
     }
     checkSpeaker("earpiece", false, "扬声器已关")
@@ -227,8 +227,15 @@ import UIKit
     speaker.sendActions(for: .touchUpInside)
     checkSpeaker("speaker", false, "扬声器已关")
     precondition(events == ["switchCamera", "setQualitySd", "toggleSpeaker", "toggleSpeaker"])
-    checkSpeaker("bluetooth", false, "蓝牙设备")
-    checkSpeaker("wired", false, "有线耳机")
+    let beforeHeadset = events
+    checkSpeaker("bluetooth", true, "蓝牙设备", tappable: false)
+    speaker.sendActions(for: .touchUpInside)
+    checkSpeaker("wired", false, "有线耳机", tappable: false)
+    speaker.sendActions(for: .touchUpInside)
+    precondition(events == beforeHeadset, "a headset must block even queued speaker taps")
+    checkSpeaker("speaker", true, "扬声器已开")
+    speaker.sendActions(for: .touchUpInside)
+    precondition(events == beforeHeadset + ["toggleSpeaker"])
     state["canControl"] = false
     show()
     precondition(!speaker.isEnabled)

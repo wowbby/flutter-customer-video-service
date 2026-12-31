@@ -654,7 +654,18 @@ void main() {
       }.entries) {
         transport.emit('audioRoute', session, {'route': route.key});
         await tester.pump();
-        expect(find.text(route.value), findsOneWidget);
+        final label = find.text(route.value);
+        expect(label, findsOneWidget);
+        final button = tester.widget<InkWell>(
+            find.ancestor(of: label, matching: find.byType(InkWell)).first);
+        if (route.key == 'bluetooth' || route.key == 'wired') {
+          expect(button.onTap, isNull);
+          await tester.tap(label, warnIfMissed: false);
+          await tester.pump();
+          expect(transport.calls.where((c) => c.$1 == 'setSpeaker'), isEmpty);
+        } else {
+          expect(button.onTap, isNotNull);
+        }
       }
       await tester.tap(find.text('扬声器已开'));
       await tester.pump();
