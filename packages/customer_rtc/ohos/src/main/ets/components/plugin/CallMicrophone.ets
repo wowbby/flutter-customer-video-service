@@ -133,7 +133,6 @@ export class CallMicrophone {
     options.publishMicrophoneTrack = false;
     options.publishCustomAudioTrack = true;
     options.publishCustomAudioTrackId = track;
-    options.enableAudioRecordingOrPlayout = true;
   }
 
   connected(): void {

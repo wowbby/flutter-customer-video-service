@@ -114,7 +114,7 @@ enum CallPhase {
 
 enum CallLifecycleSource { flutter, nativeHost }
 
-enum MediaTrack { localAudio, localVideo, remoteVideo }
+enum MediaTrack { localAudio, localVideo, remoteVideo, remoteAudio }
 
 enum TrackActivity { stopped, starting, active, frozen, failed }
 

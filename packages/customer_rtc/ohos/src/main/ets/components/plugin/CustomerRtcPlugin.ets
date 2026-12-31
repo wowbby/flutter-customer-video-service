@@ -13,6 +13,8 @@ import { SystemCallMonitor } from './SystemCallMonitor';
 import { CleanupPolicy } from './CleanupPolicy';
 import { VoipAudioTask } from './VoipAudioTask';
 import { CallMicrophone } from './CallMicrophone';
+import { RemotePlayout } from './RemotePlayout';
+import { CallAudioOutput, isHeadset } from './CallAudioOutput';
 
 class RtcOperationError extends Error {
   readonly sdkCode: number;
@@ -41,7 +43,10 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
   private generation: number = 0;
   private remoteUid: number = 0;
   private expectedPeerUid: number = 0;
+  private playout?: RemotePlayout;
+  private output: CallAudioOutput = new CallAudioOutput();
   private lastAudioRoute: string = '';
+  private awaitingRenderer: boolean = false;
   private routeCheckEpoch: number = 0;
   private routeTimer?: number;
   private phone: SystemCallMonitor = new SystemCallMonitor();
@@ -230,6 +235,22 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           this.reportMicrophone(id, generation);
         }
       },
+      onAudioSubscribeStateChanged: (_channel, uid, _old, state) => {
+        if (!this.current(id, generation) || !uid || uid !== this.remoteUid) { return; }
+        this.mediaDiagnostic(id, generation, `audioSubscription state=${state}`);
+        this.playout?.subscription(state);
+      },
+      onRemoteAudioStateChanged: (uid, state, reason) => {
+        if (!this.current(id, generation) || !uid || uid !== this.remoteUid) { return; }
+        this.playout?.stream(state, reason);
+        this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([
+          ['track', 'remoteAudio'], ['uid', uid], ['state', state], ['reason', reason]]));
+      },
+      onRemoteAudioStats: stats => {
+        if (this.current(id, generation) && stats.uid && this.remoteUid === stats.uid) {
+          this.mediaDiagnostic(id, generation, `remoteAudio kbps=${stats.receivedBitrate}`);
+        }
+      },
       onRemoteVideoStateChanged: (uid, state, reason) => {
         if (uid !== 0 && this.remoteUid === uid) {
           this.rtcEvent(id, generation, 'mediaTrackState', new Map<string, Object>([['track', 'remoteVideo'], ['uid', uid], ['state', state], ['reason', reason]]));
@@ -256,6 +277,12 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           this.watchCapture(id, generation);
         }
         this.rtcEvent(id, generation, 'joined', new Map<string, Object>([['uid', uid]]));
+        this.output.observe(() => {
+          if (this.current(id, generation) && !this.phoneRang && !this.audioRestorePending) {
+            this.reportAudioRoute(id, generation);
+          }
+        });
+        this.applyCallOutput(id, generation);
       },
       onUserJoined: (uid: number) => {
         if (!this.current(id, generation) || !this.engine || this.remoteUid !== 0 || uid <= 0 ||
@@ -280,11 +307,16 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
           return;
         }
         this.remoteUid = uid;
+        this.playout = new RemotePlayout(() => this.restorePlayout(id, generation, uid, true));
+        if (this.phoneRang || this.audioRestorePending) { this.playout.pause(); }
+        this.restorePlayout(id, generation, uid, false);
         this.bindVideos();
         this.rtcEvent(id, generation, 'remoteJoined', new Map<string, Object>([['uid', uid]]));
       },
       onUserOffline: (uid: number) => {
         if (!this.current(id, generation) || this.remoteUid !== uid) { return; }
+        this.playout?.pause();
+        this.playout = undefined;
         this.remoteUid = 0;
         this.host.clearRemoteSize(id);
         // A departing UID can rejoin after we have selected another member.
@@ -576,6 +608,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       }
     } else if (state === 'ringing') {
       this.cancelRouteCheck();
+      this.playout?.pause();
       this.resetSdkObservation();
       this.phoneRang = true;
       if (this.session === id && this.pending) {
@@ -618,6 +651,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       this.audioRestorePending = !this.canRestorePhoneAudio(id);
       if (this.audioRestorePending) { return; }
       this.host.phoneReleasedAudio(id);
+      this.playout?.resume();
     }
     if (mic) {
       const muted = ringing || this.userMuted;
@@ -637,7 +671,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     catch (_) { retry = true; }
     if (!ringing && this.reportAudioRoute(id, generation)) {
       try {
-        if (this.builtInOnly() && engine.setEnableSpeakerphone(this.userSpeaker) !== 0) { retry = true; }
+        if (this.output.builtInOnly() && engine.setEnableSpeakerphone(this.userSpeaker) !== 0) { retry = true; }
       } catch (_) { retry = true; }
     }
     if (retry && retries > 0) {
@@ -656,6 +690,25 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     }
     return state === 'ringing' || this.phoneRang;
   }
+  private restorePlayout(id: string, generation: number, uid: number, retry: boolean): boolean {
+    const engine = this.engine;
+    if (!this.current(id, generation) || !engine || this.remoteUid !== uid || this.phoneRang ||
+        this.audioRestorePending || !this.canRestorePhoneAudio(id) || this.protectsPhoneBackground(id)) { return false; }
+    // Restore only the RTC playback gain. Do not change system volume, the
+    // local microphone, or the selective subscription policy of this channel.
+    try {
+      const result = engine.adjustPlaybackSignalVolume(100);
+      this.mediaDiagnostic(id, generation, `playout volumeResult=${result}`);
+    } catch (_) {}
+    if (retry) {
+      try {
+        const result = engine.muteRemoteAudioStream(uid, false);
+        this.mediaDiagnostic(id, generation, `playout subscribeResult=${result}`);
+      } catch (_) {}
+      this.applyCallOutput(id, generation);
+    }
+    return true;
+  }
   private currentRouteCheck(id: string, generation: number, epoch: number): boolean {
     return this.current(id, generation) && epoch === this.routeCheckEpoch && !this.phoneRang && !this.audioRestorePending;
   }
@@ -664,12 +717,21 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     if (this.routeTimer !== undefined) { clearTimeout(this.routeTimer); }
     this.routeTimer = undefined;
   }
-  private builtInOnly(): boolean {
+  // A default set before joining can be lost when the audio module starts.
+  // Apply the desired built-in output only after confirming no headset owns it.
+  private applyCallOutput(id: string, generation: number): void {
+    if (!this.current(id, generation) || !this.engine || this.phoneRang || this.audioRestorePending) { return; }
+    const route = this.output.read();
+    this.awaitingRenderer = !route;
+    this.publishRoute(id, generation, route);
+    if (isHeadset(route) || this.host.isBackground || this.audioAppBackground ||
+        !this.output.builtInOnly() || this.protectsPhoneBackground(id)) { return; }
+    this.cancelRouteCheck();
     try {
-      const devices = audio.getAudioManager().getRoutingManager().getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG);
-      return devices.length > 0 && devices.every(device =>
-        device.deviceType === audio.DeviceType.SPEAKER || device.deviceType === audio.DeviceType.EARPIECE);
-    } catch (_) { return false; }
+      const result = this.engine.setEnableSpeakerphone(this.userSpeaker);
+      this.mediaDiagnostic(id, generation, `callOutput sdkResult=${result}`);
+    } catch (_) { /* A confirmed mismatch can still be corrected via AudioKit. */ }
+    this.refreshSpeakerRoute(id, generation, this.routeCheckEpoch);
   }
   // Observe at 0, 40, 120 and 280 ms. Retry once only for a confirmed built-in
   // mismatch, then check the device again. Periodic stats remain the fallback.
@@ -682,56 +744,54 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       if (epoch !== this.routeCheckEpoch || attempt >= 4) { return; }
       if (attempt === 3) {
         if (!mismatch || this.host.isBackground || this.audioAppBackground ||
-            !this.builtInOnly() || this.protectsPhoneBackground(id)) { return; }
-        if (this.engine?.setEnableSpeakerphone(this.userSpeaker) !== 0) { return; }
+            !this.output.builtInOnly() || this.protectsPhoneBackground(id)) { return; }
+        try {
+          await this.output.correctBuiltIn(this.userSpeaker);
+        } catch (_) {
+          if (!this.currentRouteCheck(id, generation, epoch) || this.host.isBackground || this.audioAppBackground ||
+              !this.output.builtInOnly() || this.protectsPhoneBackground(id) ||
+              this.output.read() !== (this.userSpeaker ? 'earpiece' : 'speaker')) { return; }
+          if (this.engine?.setEnableSpeakerphone(this.userSpeaker) !== 0) { return; }
+        }
+        if (!this.currentRouteCheck(id, generation, epoch)) { return; }
       }
       this.routeTimer = setTimeout(() => {
         this.refreshSpeakerRoute(id, generation, epoch, attempt + 1);
       }, 40 << attempt);
     } catch (_) {} // AudioKit observation is optional, independent of the SDK command result.
   }
+  private publishRoute(id: string, generation: number, route: string): void {
+    if (!route || (route === 'other' && !isHeadset(this.lastAudioRoute))) { return; }
+    if (route === (this.userSpeaker ? 'speaker' : 'earpiece') || isHeadset(route)) {
+      this.cancelRouteCheck();
+    }
+    if (route !== this.lastAudioRoute) {
+      this.lastAudioRoute = route;
+      this.rtcEvent(id, generation, 'audioRoute', new Map<string, Object>([['route', route]]));
+    }
+  }
+
   private reportAudioRoute(id: string, generation: number, sample?: audio.AudioRendererChangeInfoArray): boolean {
-    // This HAR has no routing delegate. Query the OS's current communication renderers;
-    // report a route only when their output device is unambiguous.
-    try {
-      const renderers = sample ?? audio.getAudioManager().getStreamManager().getCurrentAudioRendererInfoArraySync();
-      const streams = renderers.filter((stream) =>
-        stream.rendererInfo.usage === audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION ||
-        stream.rendererInfo.usage === audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION);
-      let route = '';
-      for (const stream of streams) {
-        for (const device of stream.deviceDescriptors) {
-          let next = 'other';
-          switch (device.deviceType) {
-            case audio.DeviceType.SPEAKER: next = 'speaker'; break;
-            case audio.DeviceType.EARPIECE: next = 'earpiece'; break;
-            case audio.DeviceType.WIRED_HEADPHONES:
-            case audio.DeviceType.WIRED_HEADSET:
-            case audio.DeviceType.USB_HEADSET: next = 'wired'; break;
-            case audio.DeviceType.BLUETOOTH_A2DP:
-            case audio.DeviceType.BLUETOOTH_SCO: next = 'bluetooth'; break;
-          }
-          if (route && next !== route) { route = 'other'; break; }
-          route = next;
-        }
-      }
-      if (!route) { route = 'other'; }
-      // The renderer can disappear briefly or list both outputs while switching.
-      if (route === 'other') { return false; }
-      // A periodic sample can also confirm the switch or detect a headset
-      // before an older async read returns. Invalidate any outstanding probes.
-      if (route === (this.userSpeaker ? 'speaker' : 'earpiece') || route === 'wired' || route === 'bluetooth') {
-        this.cancelRouteCheck();
-      }
-      if (route !== this.lastAudioRoute) {
-        this.lastAudioRoute = route;
-        this.rtcEvent(id, generation, 'audioRoute', new Map<string, Object>([['route', route]]));
-      }
-      return route === (this.userSpeaker ? 'earpiece' : 'speaker');
-    } catch (_) {
-      // Route introspection is optional on older OS versions.
+    const route = this.output.read(sample);
+    const disconnected = isHeadset(this.lastAudioRoute) && !isHeadset(route) && this.output.builtInOnly();
+    if (disconnected) {
+      this.userSpeaker = true;
+      this.publishRoute(id, generation, route || 'other');
+      this.applyCallOutput(id, generation);
       return false;
     }
+    this.publishRoute(id, generation, route);
+    const mismatch = route === (this.userSpeaker ? 'earpiece' : 'speaker');
+    if (route && this.awaitingRenderer) {
+      // A remote peer may start sending after the initial checks have ended.
+      // Observe the first renderer once. Do not keep enforcing the default.
+      this.awaitingRenderer = false;
+      if (!sample && mismatch) {
+        this.cancelRouteCheck();
+        this.refreshSpeakerRoute(id, generation, this.routeCheckEpoch);
+      }
+    }
+    return mismatch;
   }
   private encoder(quality: string): VideoEncoderConfiguration {
     if (quality !== 'hd' && quality !== 'sd') { throw new Error('invalid_arguments'); }
@@ -847,6 +907,14 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
         case 'setSpeaker': {
           const speaker = this.booleanArgument(call, 'enabled');
           const held = this.phoneRang || this.audioRestorePending;
+          // Also guard bridge calls and a tap queued just before headset takeover.
+          const output = this.output.read();
+          if (isHeadset(output) || (!output && isHeadset(this.lastAudioRoute))) {
+            this.publishRoute(id, this.generation, output);
+            break;
+          }
+          if (!held && isHeadset(this.lastAudioRoute)) { this.publishRoute(id, this.generation, output); }
+          this.awaitingRenderer = false;
           this.cancelRouteCheck();
           if (!held) { this.check(engine.setEnableSpeakerphone(speaker)); }
           this.userSpeaker = speaker;
@@ -928,6 +996,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     CustomerRtcPlugin.owner = this;
     this.expectedPeerUid = expected ?? 0;
     this.lastAudioRoute = '';
+    this.awaitingRenderer = false;
     this.userMuted = waiting && snapshot.muted;
     this.userCamera = !waiting || snapshot.cameraEnabled;
     this.previewStopped = false;
@@ -993,6 +1062,7 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       }
       this.deferredVideo = this.host.isBackground || (waiting && this.audioAppBackground) || !this.userCamera;
       if (!this.deferredVideo) { this.check(engine.enableVideo()); }
+      this.check(engine.enableAudio());
       this.check(engine.setDefaultAudioRoutetoSpeakerphone(true));
       this.previewStopped = this.deferredVideo;
       if (!this.deferredVideo) {
@@ -1003,8 +1073,8 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
       options.channelProfile = Constants.ChannelProfile.COMMUNICATION;
       options.publishCameraTrack = !this.deferredVideo; options.publishMicrophoneTrack = true;
       options.autoSubscribeAudio = false; options.autoSubscribeVideo = false;
+      options.enableAudioRecordingOrPlayout = true;
       if (this.microphone) {
-        this.check(engine.enableAudio());
         this.microphone.hold(this.userMuted);
         this.microphone.attach(engine, options);
         this.check(engine.enableLocalAudio(false));
@@ -1030,6 +1100,9 @@ export default class CustomerRtcPlugin implements FlutterPlugin, MethodCallHandl
     const id = this.session;
     if (id === this.phone.sessionId) { this.phone.stop(); }
     ++this.generation;
+    this.output.stop();
+    this.playout?.pause();
+    this.playout = undefined;
     this.session = null;
     this.clearCaptureCheck();
     this.cancelRouteCheck();

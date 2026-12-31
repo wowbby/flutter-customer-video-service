@@ -40,7 +40,7 @@ const telephony = {
 let routeDevice = 2;
 const renderers = (...devices) => devices.map(deviceType => ({rendererInfo:{usage:1}, deviceDescriptors:[{deviceType}]}));
 let readRenderers = async () => renderers(routeDevice);
-const audio = {DeviceFlag:{OUTPUT_DEVICES_FLAG:1}, StreamUsage:{STREAM_USAGE_VOICE_COMMUNICATION:1}, DeviceType:{SPEAKER:1, EARPIECE:2, BLUETOOTH_SCO:3, WIRED_HEADSET:4},
+const audio = {CommunicationDeviceType:{SPEAKER:1},DeviceFlag:{OUTPUT_DEVICES_FLAG:1}, StreamUsage:{STREAM_USAGE_VOICE_COMMUNICATION:1,STREAM_USAGE_VIDEO_COMMUNICATION:17,STREAM_USAGE_MUSIC:3}, DeviceType:{SPEAKER:1, EARPIECE:2, BLUETOOTH_SCO:3, WIRED_HEADSET:4,BLUETOOTH_A2DP:5,USB_HEADSET:6,WIRED_HEADPHONES:7},
   InterruptHint:{INTERRUPT_HINT_RESUME:1,INTERRUPT_HINT_PAUSE:2,INTERRUPT_HINT_STOP:3,INTERRUPT_HINT_MUTE:6,INTERRUPT_HINT_UNMUTE:7},
   AudioState:{STATE_RUNNING:2,STATE_STOPPED:3,STATE_RELEASED:4,STATE_PAUSED:5},
   AudioChannel:{CHANNEL_1:1}, AudioSamplingRate:{SAMPLE_RATE_16000:16000},
@@ -56,7 +56,11 @@ const native = {
   CameraCapturerConfiguration: class {}, CaptureFormat: class {}, VideoEncoderConfiguration: class {},
   VideoDimensions: class { constructor(width, height) { this.width = width; this.height = height; } },
   VideoCanvas: class { constructor(id) { this.id = id; } },
-  Constants: { AudioTrackType:{DIRECT:1}, LocalAudioStreamState:{STOPPED:0,RECORDING:1,ENCODING:2,FAILED:3},
+  Constants: {
+    RemoteAudioStreamState:{STOPPED:0,STARTING:1,DECODING:2,FROZEN:3,FAILED:4},
+    RemoteAudioStreamReason:{LOCAL_MUTED:3,REMOTE_MUTED:5,REMOTE_UNMUTED:6,REMOTE_OFFLINE:7},
+    StreamSubscribeState:{NO_SUBSCRIBED:1,SUBSCRIBING:2,SUBSCRIBED:3},
+    AudioTrackType:{DIRECT:1}, LocalAudioStreamState:{STOPPED:0,RECORDING:1,ENCODING:2,FAILED:3},
     LocalAudioStreamReason: {OK:0,DEVICE_NO_PERMISSION:2,INTERRUPTED:8, DEVICE_BUSY:3, CAPTURE_FAILURE:4}, LocalVideoStreamState: {FAILED:3},
     LocalVideoStreamReason: {FAILURE:1}, VideoSourceType: { CAMERA_PRIMARY: 0 },
     CameraDirection: { REAR: 0, FRONT: 1 }, LogLevel: { NONE: 0 }, ChannelProfile: { COMMUNICATION: 0 } }
@@ -103,6 +107,8 @@ const { default: Plugin } = load('CustomerRtcPlugin', {
   './HostPresentation': hostTypes, '@kit.AudioKit': {audio}, '@shengwang/rtc-full': native,
   './CustomerViews': {}, '../../../../../BuildProfile': { DEBUG: false },
   './CallWindowBars': load('CallWindowBars', { '@kit.ArkUI': {} }),
+  './RemotePlayout': load('RemotePlayout', {'@shengwang/rtc-full':native}),
+  './CallAudioOutput': load('CallAudioOutput', {'@kit.AudioKit':{audio}}),
   './CleanupPolicy': load('CleanupPolicy')
 });
 function invoke(plugin, method, args) {
@@ -113,7 +119,8 @@ function invoke(plugin, method, args) {
   }));
 }
 function engine(overrides = {}) {
-  return { stopPreview: () => 0, enableLocalVideo: () => 0, enableLocalAudio: () => 0,
+  return { enableAudio: () => 0, adjustPlaybackSignalVolume: () => 0, setEnableSpeakerphone: () => 0,
+    stopPreview: () => 0, enableLocalVideo: () => 0, enableLocalAudio: () => 0,
     setupLocalVideo: () => 0, setupRemoteVideo: () => 0, leaveChannel: () => 0,
     muteLocalAudioStream: () => 0, ...overrides };
 }
@@ -319,6 +326,206 @@ async function testCaptureRecovery() {
     audio.createAudioCapturer=originalFactory; testTime=undefined;
   }
 }
+async function testRemotePlayout() {
+  const subs = [], volume = [], events = [];
+  const id = 'downlink';
+  const p = active(id,engine({
+    muteRemoteAudioStream: (uid,mute) => { subs.push([uid,mute]); return 0; },
+    muteRemoteVideoStream: () => 0,
+    adjustPlaybackSignalVolume: value => { volume.push(value); return 0; }
+  }));
+  p.expectedPeerUid = 13;
+  p.sink = {success: e => { if (e.get('type') === 'mediaTrackState') events.push(Object.fromEntries(e)); }};
+  const h = p.handlers(id,p.generation);
+  const timers = new Set(), original = global.setTimeout, cancel = global.clearTimeout;
+  global.setTimeout = (fn,ms,...args) => {
+    if (ms < 300) return original(fn,ms,...args);
+    timers.add(fn);
+    return fn;
+  };
+  global.clearTimeout = task => { if (!timers.delete(task)) cancel(task); };
+  const tick = () => { for (const fn of [...timers]) { timers.delete(fn); fn(); } };
+  try {
+    h.onUserJoined(12);
+    assert.deepEqual(volume,[]);
+    h.onUserJoined(13);
+    assert.deepEqual(volume,[100],'restore SDK playout for the selected peer');
+    h.onRemoteAudioStateChanged(12,4,0);
+    h.onAudioSubscribeStateChanged('test',12,3,1,1);
+    h.onRemoteAudioStateChanged(13,2,0);
+    h.onRemoteAudioStats({uid:13,receivedBitrate:31});
+    tick();
+    await new Promise(resolve => original(resolve,10));
+    assert.deepEqual(events.map(e=>[e.track,e.uid,e.state,e.reason]),[['remoteAudio',13,2,0]]);
+    assert.deepEqual(subs,[[13,false]]);
+    h.onRemoteAudioStateChanged(13,3,1);
+    h.onRemoteAudioStats({uid:13,receivedBitrate:0});
+    tick();
+    assert.equal(subs.length,1,'congestion and silence do not prove a subscription failure');
+    h.onRemoteAudioStateChanged(13,4,0);
+    h.onAudioSubscribeStateChanged('test',13,3,1,1);
+    tick();
+    assert.deepEqual(subs,[[13,false],[13,false]],'repair only the active peer once');
+    assert.deepEqual(volume,[100,100]);
+    h.onRemoteAudioStateChanged(13,4,0);
+    tick();
+    assert.equal(subs.length,2,'no retry loop');
+    h.onRemoteAudioStateChanged(13,2,0);
+    h.onAudioSubscribeStateChanged('test',13,3,1,1);
+    h.onAudioSubscribeStateChanged('test',13,2,3,1);
+    tick();
+    h.onRemoteAudioStateChanged(13,0,5);
+    h.onAudioSubscribeStateChanged('test',13,3,1,1);
+    tick();
+    assert.equal(subs.length,2,'honour remote mute and natural recovery');
+    h.onRemoteAudioStateChanged(13,2,6);
+    h.onAudioSubscribeStateChanged('test',13,3,1,1);
+    tick();
+    assert.equal(subs.length,3,'recover confirmed subscription loss');
+    h.onRemoteAudioStateChanged(13,2,0);
+    h.onRemoteAudioStateChanged(13,0,3);
+    p.phoneChanged(id,'ringing');
+    h.onRemoteAudioStateChanged(13,4,0);
+    tick();
+    assert.equal(subs.length,3);
+    assert.equal(volume.at(-1),0,'never override an incoming system call');
+    p.phoneChanged(id,'idle');
+    tick();
+    assert.equal(volume.at(-1),100);
+    assert.equal(subs.length,4,'a failure during ringing must not consume the retry');
+    h.onRemoteAudioStateChanged(13,2,0);
+    h.onRemoteAudioStateChanged(13,4,0);
+    const stale = [...timers];
+    assert.ok(stale.length);
+    h.onUserOffline(13);
+    h.onUserJoined(13);
+    const count = subs.length;
+    stale.forEach(fn=>fn());
+    assert.equal(subs.length,count,'ignore previous peer even when the same UID rejoins');
+    h.onRemoteAudioStateChanged(13,4,0);
+    await invoke(p,'leave',{sessionId:id});
+    h.onRemoteAudioStateChanged(13,4,0);
+    assert.equal(timers.size,0);
+  } finally {
+    global.setTimeout = original;
+    global.clearTimeout = cancel;
+  }
+}
+
+async function testDelayedOutput() {
+  const oldManager = audio.getAudioManager, sdk = [], system = [], routes = [];
+  let sample = [], devices = [1,2];
+  const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
+  const stream = {getCurrentAudioRendererInfoArraySync:()=>sample, getCurrentAudioRendererInfoArray:async()=>sample};
+  const routing = {
+    getDevicesSync: () => devices.map(deviceType=>({deviceType})),
+    getPreferredOutputDeviceForRendererInfoSync: ({usage}) => [{deviceType:usage===3 ? 5 : 2}],
+    setCommunicationDevice: async (type,enable) => {
+      assert.equal(type,audio.CommunicationDeviceType.SPEAKER);
+      system.push(enable);
+      sample=renderers(enable ? 1 : 2);
+    }
+  };
+  audio.getAudioManager = () => ({getRoutingManager:()=>routing,getStreamManager:()=>stream});
+  const id = 'late-output', p = active(id,engine({setEnableSpeakerphone: v=>{sdk.push(v);return 0;}}));
+  const h = p.handlers(id,p.generation);
+  const toggle = enabled => invoke(p,'setSpeaker',{sessionId:id,enabled});
+  p.sink = {success: e => { if (e.get('type') === 'audioRoute') routes.push(e.get('route')); }};
+  try {
+    // Media preference is used only to detect a headset in the gap before RTC starts.
+    assert.equal(p.output.read(),'bluetooth');
+    routing.getPreferredOutputDeviceForRendererInfoSync = () => [{deviceType:2}];
+    h.onJoinChannelSuccess('test',1);
+    await sleep(360);
+    assert.deepEqual(sdk,[true]);
+    assert.deepEqual(system,[],'no confirmed mismatch before the communication renderer starts');
+    sample=renderers(2);
+    h.onRtcStats();
+    await sleep(680);
+    assert.deepEqual(system,[true],'late receiver despite a successful SDK call must be corrected');
+    assert.deepEqual(routes,['earpiece','speaker']);
+    await toggle(false);
+    await sleep(680);
+    assert.deepEqual(system,[true,false]);
+    assert.equal(routes.at(-1),'earpiece');
+    await toggle(true);
+    devices=[1,2,3];
+    await sleep(350);
+    assert.deepEqual(system,[true,false],'never apply a delayed correction when an accessory is connecting');
+    sample=renderers(3);
+    h.onRtcStats();
+    await sleep(10);
+    assert.equal(routes.at(-1),'bluetooth');
+    devices=[1,2];
+    sample=renderers(2);
+    p.engine.setEnableSpeakerphone = () => -11;
+    h.onRtcStats();
+    await sleep(680);
+    assert.deepEqual(system,[true,false,true],'unplug can recover a rejected SDK default via AudioKit');
+    assert.equal(routes.at(-1),'speaker');
+    await invoke(p,'leave',{sessionId:id});
+  } finally { audio.getAudioManager = oldManager; }
+}
+
+async function testCallOutput() {
+  const previous = audio.getAudioManager, events = [], actions = [];
+  const listeners = new Map();
+  const stream = {
+    getCurrentAudioRendererInfoArraySync: () => sample,
+    getCurrentAudioRendererInfoArray: async () => sample,
+    on: (key, fn) => listeners.set(key,fn),
+    off: (key, fn) => { if (listeners.get(key) === fn) listeners.delete(key); }
+  };
+  let available = [1,2,3], sample = [], preferred = 3;
+  const routing = {
+    getDevicesSync: () => available.map(deviceType => ({deviceType})),
+    getPreferredOutputDeviceForRendererInfoSync: () => [{deviceType:preferred}],
+    on: (key, flag, fn) => listeners.set(key,fn),
+    off: stream.off
+  };
+  audio.getAudioManager = () => ({getStreamManager:()=>stream,getRoutingManager:()=>routing});
+  const id = 'headset', p = active(id,engine({ setEnableSpeakerphone: v => {actions.push(v);return 0;} }));
+  p.sink = {success: e => { if (e.get('type') === 'audioRoute') events.push(e.get('route')); }};
+  const h = p.handlers(id,p.generation);
+  const wait = () => new Promise(resolve=>setTimeout(resolve,15));
+  const toggle = enabled => invoke(p,'setSpeaker',{sessionId:id,enabled});
+  try {
+    h.onJoinChannelSuccess('test',1);
+    await wait();
+    assert.deepEqual(events,['bluetooth'],'preconnected headset before RTC stats, without communication renderer');
+    await toggle(false);
+    assert.deepEqual(actions,[],'never switch a headset behind the UI');
+    preferred=4; available=[1,2,4]; sample=renderers(1,4);
+    listeners.get('deviceChange')();
+    await wait();
+    assert.equal(events.at(-1),'wired','use corroborated preferred output during handoff');
+    await toggle(true);
+    assert.deepEqual(actions,[]);
+    preferred=2; available=[1,2]; sample=[];
+    listeners.get('deviceChange')();
+    await wait();
+    assert.deepEqual(actions,[true],'headset removal restores speaker');
+    assert.equal(events.at(-1),'other','unplug without a renderer clears the stale headset label');
+    sample=renderers(1);
+    listeners.get('audioRendererChange')();
+    await wait();
+    assert.equal(events.at(-1),'speaker');
+    await toggle(false);
+    sample=renderers(2);
+    h.onRtcStats();
+    await wait();
+    assert.deepEqual(actions,[true,false],'preserve an explicit receiver selection');
+    assert.equal(events.at(-1),'earpiece');
+    const late = listeners.get('deviceChange');
+    await invoke(p,'leave',{sessionId:id});
+    assert.equal(listeners.size,0,'remove only this session’s listeners');
+    late();
+    h.onRtcStats();
+    await wait();
+    assert.deepEqual(actions,[true,false]);
+  } finally { audio.getAudioManager = previous; }
+}
+
 async function testSpeakerRoute() {
   const actions = [], routes = [], reads = [];
   const plugin = active('route', engine({
@@ -358,14 +565,14 @@ async function testSpeakerRoute() {
     routeDevice = audio.DeviceType.EARPIECE;
     beforeHeadset(renderers(1));
     await wait(10);
-    assert.deepEqual(routes, ['speaker','bluetooth','wired'], 'preserve the newer headset observation from stats');
+    assert.deepEqual(routes, ['speaker','bluetooth','earpiece','wired'], 'preserve the newer headset observation from stats');
 
     await toggle(true);
     const oldSession = reads.shift();
     ++plugin.generation;
     oldSession(renderers(1));
     await wait(10);
-    assert.equal(plugin.lastAudioRoute, 'wired', 'ignore a prior generation of the same session id');
+    assert.equal(plugin.lastAudioRoute, 'earpiece', 'ignore a prior generation of the same session id');
     await toggle(true);
     const interrupted = reads.shift();
     plugin.phoneChanged('route', 'ringing');
@@ -376,7 +583,7 @@ async function testSpeakerRoute() {
     await wait(10);
     assert.equal(actions.length, actionCount, 'the dialer owns audio');
     assert.equal(reads.length, 0);
-    assert.deepEqual(routes, ['speaker','bluetooth','wired']);
+    assert.deepEqual(routes, ['speaker','bluetooth','earpiece','wired']);
     plugin.phoneRang = false;
     plugin.audioRestorePending = true;
     await toggle(true);
@@ -389,12 +596,12 @@ async function testSpeakerRoute() {
     await toggle(true);
     await wait(750);
     assert.equal(samples, 5, 'confirm the one retry through another observation');
-    assert.deepEqual(routes, ['speaker','bluetooth','wired','earpiece'], 'missing output is not a route change');
+    assert.deepEqual(routes, ['speaker','bluetooth','earpiece','wired'], 'missing output is not a route change');
     assert.equal(actions.length, actionCount + 2, 'one bounded retry for an observed built-in mismatch');
     routeDevice = audio.DeviceType.WIRED_HEADSET;
     await toggle(true);
     await wait(420);
-    assert.equal(actions.length, actionCount + 3, 'do not repeat a command after a headset was connected');
+    assert.equal(actions.length, actionCount + 2, 'do not send any command when a headset is already active');
     routeDevice = audio.DeviceType.EARPIECE;
     plugin.engine.setEnableSpeakerphone = () => -11;
     const beforeError = samples;
@@ -413,6 +620,9 @@ async function testSpeakerRoute() {
 const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); process.exit(1); }, 10000);
 (async () => {
   await testCaptureRecovery();
+  await testRemotePlayout();
+  await testCallOutput();
+  await testDelayedOutput();
   await testSpeakerRoute();
   const {CallWindowBars} = load('CallWindowBars', {'@kit.ArkUI': {}});
   const barCalls = [], original = {statusBarColor: '#ff663322', statusBarContentColor: '#ff010203'};
@@ -566,6 +776,7 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
   assert.equal(direction, native.Constants.CameraDirection.REAR);
   assert.deepEqual([dimensions.width, dimensions.height], [640, 360]);
   assert.deepEqual([captures[0].width, captures[0].height, captures[0].fps], [1280, 720, 15]);
+  assert.equal(options.enableAudioRecordingOrPlayout, true);
   assert.equal(options.autoSubscribeAudio, false); assert.equal(options.autoSubscribeVideo, false);
   handlers.onUserJoined(99); handlers.onUserJoined(21); handlers.onUserJoined(44);
   assert.deepEqual(subscriptions, [['audio', 21, false], ['video', 21, false]]);
@@ -1402,6 +1613,8 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     assert.equal(joinedOptions.publishMicrophoneTrack,false);
     assert.equal(joinedOptions.publishCustomAudioTrack,true);
     assert.equal(joinedOptions.publishCustomAudioTrackId,7);
+    assert.equal(joinedOptions.enableAudioRecordingOrPlayout,true);
+    assert.equal(joinedOptions.autoSubscribeAudio,false);
     assert.equal(joinedOptions.autoSubscribeVideo,false);
     send(samples);
     assert.equal(pushes.length,0,'do not send on join acceptance');
@@ -1410,7 +1623,7 @@ const deadline = setTimeout(() => { console.error('RTC plugin test timed out'); 
     await present({sessionId:q,phase:'connected',businessState:'accepted',backgroundAudio:true});
     assert.equal(sessions.at(-1).states.at(-1).state,2);
     assert.equal(sessions.at(-1).metadata.name, '视频客服');
-    assert.deepEqual(operations,[],'background join must not enable camera or preview');
+    assert.deepEqual(operations,[['volume',100]],'background join restores playout without camera or preview');
     send(samples);
     assert.equal(pushes.length,0,'discard frames crossing the join boundary');
     testTime+=301;

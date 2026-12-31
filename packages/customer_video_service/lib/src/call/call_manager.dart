@@ -1106,7 +1106,8 @@ class CallManager extends SessionNotifier {
           MediaTrack.values.where((t) => t.name == event['track']).firstOrNull;
       final value = event['state'], reason = event['reason'];
       if (track == null || value is! int || reason is! int) return;
-      final remote = track == MediaTrack.remoteVideo;
+      final remote =
+          track == MediaTrack.remoteVideo || track == MediaTrack.remoteAudio;
       if (remote && (uid == null || uid != _remoteUid)) return;
       final activity = switch (value) {
         0 => TrackActivity.stopped,
@@ -1120,7 +1121,7 @@ class CallManager extends SessionNotifier {
       final last = trackStates[track];
       if (last?.activity == activity && last?.reason == reason) return;
       trackStates[track] = TrackObservation(activity, reason);
-      if (remote &&
+      if (track == MediaTrack.remoteVideo &&
           (activity == TrackActivity.stopped ||
               activity == TrackActivity.failed)) {
         _remoteVideo = false;
@@ -1238,6 +1239,7 @@ class CallManager extends SessionNotifier {
           _remoteUid = null;
           remoteWeak = false;
           trackStates.remove(MediaTrack.remoteVideo);
+          trackStates.remove(MediaTrack.remoteAudio);
           bindingFailures.remove(VideoRole.remote);
           _remoteVideo = false;
           _updatePeerPhase();

@@ -887,6 +887,72 @@ void main() {
     await sub.cancel();
   });
 
+  test('remote audio observations belong only to the current peer', () async {
+    controller = VideoServiceController(
+        transport: transport, credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    void audio(int? uid) => transport.emit('mediaTrackState', id,
+        {'track': 'remoteAudio', 'uid': uid, 'state': 2, 'reason': 6});
+    TrackObservation? observation() =>
+        controller.state.media.trackStates[MediaTrack.remoteAudio];
+
+    audio(81);
+    expect(observation(), isNull);
+    transport.emit('remoteJoined', id, {'uid': 81});
+    audio(null);
+    audio(82);
+    expect(observation(), isNull);
+    audio(81);
+    expect(observation()?.activity, TrackActivity.active);
+    expect(controller.state.phase, CallPhase.connecting);
+    expect(controller.state.media.remoteVideo, isFalse);
+    transport.emit('remoteLeft', id, {'uid': 81});
+    expect(observation(), isNull);
+    transport.emit('remoteJoined', id, {'uid': 82});
+    audio(81);
+    expect(observation(), isNull);
+    audio(82);
+    expect(observation()?.activity, TrackActivity.active);
+  });
+
+  test('remote audio reports state and reason without changing the call UI',
+      () async {
+    controller = VideoServiceController(
+        transport: transport,
+        lifecycleSource: CallLifecycleSource.nativeHost,
+        credentialsProvider: (_) async => settings);
+    final id = (await controller.startCall()).sessionId;
+    await controller.acceptCall(sessionId: id);
+    transport.emit('joined', id);
+    transport.emit('remoteVideo', id, {'uid': 81});
+    transport.emit('audioRoute', id, {'route': 'speaker'});
+    final view = lastPresentation();
+    expect(view['canControl'], isTrue);
+    expect(view['speaker'], isTrue);
+    for (final (state, activity) in [
+      (1, TrackActivity.starting),
+      (2, TrackActivity.active),
+      (3, TrackActivity.frozen),
+      (4, TrackActivity.failed),
+      (0, TrackActivity.stopped),
+      (2, TrackActivity.active),
+    ]) {
+      transport.emit('mediaTrackState', id, {
+        'track': 'remoteAudio',
+        'uid': 81,
+        'state': state,
+        'reason': 7,
+      });
+      final call = controller.state;
+      final audio = call.media.trackStates[MediaTrack.remoteAudio];
+      expect(audio?.activity, activity);
+      expect(audio?.reason, 7);
+      expect(call.phase, CallPhase.connected);
+      expect(call.media.remoteVideo, isTrue);
+      expect(lastPresentation(), same(view));
+    }
+  });
+
   test('paused video rejects stale frame and render statistics until restart',
       () async {
     controller = VideoServiceController(

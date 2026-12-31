@@ -323,9 +323,11 @@ export struct CustomerRtcOverlay {
     if (this.state.probe) { return '结束测试'; }
     return this.state.showsCallSurface ? '挂断' : '取消';
   }
+  private headsetActive(): boolean {
+    return this.state.audioRoute === 'bluetooth' || this.state.audioRoute === 'wired';
+  }
   private speakerLabel(): string {
-    if (this.state.audioRoute === 'bluetooth') { return '蓝牙设备'; }
-    if (this.state.audioRoute === 'wired') { return '有线耳机'; }
+    if (this.headsetActive()) { return this.state.audioRoute === 'bluetooth' ? '蓝牙设备' : '有线耳机'; }
     return this.state.speaker ? '扬声器已开' : '扬声器已关';
   }
   private hasNotice(): boolean {
@@ -334,7 +336,7 @@ export struct CustomerRtcOverlay {
   }
   private activeControl(action: string): boolean {
     if (action === 'toggleMuted') { return !this.state.muted && !this.state.microphoneCaptureFailed; }
-    if (action === 'toggleSpeaker') { return this.state.speaker; }
+    if (action === 'toggleSpeaker') { return !this.headsetActive() && this.state.speaker; }
     return action === 'toggleCamera' && this.state.cameraEnabled && !this.state.cameraCaptureFailed;
   }
   private controlLabel(action: string): string {
@@ -350,6 +352,7 @@ export struct CustomerRtcOverlay {
     }
   }
   private controlEnabled(action: string): boolean {
+    if (action === 'toggleSpeaker' && this.headsetActive()) { return false; }
     if (action === 'toggleOrientation') { return this.state.canToggleOrientation; }
     if (action === 'hangup') {
       return !this.state.restartRequired && (this.state.phase !== 'ending' || this.state.errorCode === 'cleanupFailed');

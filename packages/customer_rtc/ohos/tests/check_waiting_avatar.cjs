@@ -296,6 +296,29 @@ test('speaker follows the latest selection and accepts repeat taps before the ro
   assert.deepEqual(commands, ['toggleSpeaker', 'toggleSpeaker', 'toggleSpeaker']);
 });
 
+test('headsets disable only the speaker, including a tap queued before the route changed', () => {
+  const state = {canControl: true, speaker: true, audioRoute: 'speaker', cameraEnabled: true};
+  const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {state: {value: state}});
+  const commands = [];
+  view.send = action => commands.push(action);
+  for (const [route, label] of [['bluetooth', '蓝牙设备'], ['wired', '有线耳机']]) {
+    // An earlier speaker preference can still be true during headset takeover.
+    state.audioRoute = route;
+    assert.equal(view.controlLabel('toggleSpeaker'), label);
+    assert.equal(view.controlEnabled('toggleSpeaker'), false);
+    assert.equal(view.activeControl('toggleSpeaker'), false);
+    view.tapControl('toggleSpeaker');
+    assert.equal(view.controlEnabled('toggleMuted'), true);
+    assert.equal(view.controlEnabled('toggleCamera'), true);
+  }
+  assert.deepEqual(commands, []);
+  state.audioRoute = 'speaker';
+  assert.equal(view.controlEnabled('toggleSpeaker'), true);
+  assert.equal(view.activeControl('toggleSpeaker'), true);
+  view.tapControl('toggleSpeaker');
+  assert.deepEqual(commands, ['toggleSpeaker']);
+});
+
 test('waiting and connected views share the same 24 vp minimize icon', () => {
   const state = {mode: 'full', showsCallSurface: false};
   const view = Object.create(runtime.exports.CustomerRtcOverlay.prototype, {
@@ -434,7 +457,8 @@ const actions = {
   toggleSpeaker: [
     {speaker: true, audioRoute: 'speaker'},
     {speaker: false, audioRoute: 'earpiece'},
-    {speaker: false, audioRoute: 'bluetooth'}
+    {speaker: false, audioRoute: 'bluetooth'},
+    {speaker: false, audioRoute: 'wired'}
   ],
   toggleCamera: [{cameraEnabled: true}, {cameraEnabled: false}],
   hangup: [{showsCallSurface: true}, {showsCallSurface: false}],
